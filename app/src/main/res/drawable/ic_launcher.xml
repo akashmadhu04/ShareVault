@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path android:pathData="M24,0 L84,0 Q108,0 108,24 L108,84 Q108,108 84,108 L24,108 Q0,108 0,84 L0,24 Q0,0 24,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="108"
+                android:endY="108"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#0E1726" />
+                <item android:offset="0.55" android:color="#111C30" />
+                <item android:offset="1.0" android:color="#162238" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Vault shield outline -->
+    <path
+        android:pathData="M54,18 L82,29 L82,53 C82,70 69,83 54,90 C39,83 26,70 26,53 L26,29 Z"
+        android:strokeWidth="3.5"
+        android:fillColor="#1A263C">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="26"
+                android:startY="18"
+                android:endX="82"
+                android:endY="90"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#00E5B8" />
+                <item android:offset="1.0" android:color="#7C6BFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Download arrow -->
+    <path
+        android:pathData="M54,33 L54,60 M43,50 L54,61 L65,50"
+        android:strokeWidth="5.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeColor="#00E5B8"
+        android:fillColor="#00000000" />
+
+    <!-- Tray bar -->
+    <path
+        android:pathData="M40,68 L68,68"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:strokeColor="#8E7FFF"
+        android:fillColor="#00000000" />
+</vector>

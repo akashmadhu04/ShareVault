@@ -1,0 +1,878 @@
+package com.sharevault.app.engine
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.webkit.MimeTypeMap
+import com.sharevault.app.data.model.ItemType
+import com.yausername.aria2c.Aria2c
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+data class DownloadOutcome(
+    val file: File,
+    val title: String,
+    val uploader: String,
+    val itemType: ItemType,
+    val mimeType: String,
+    val durationMs: Long,
+    val width: Int,
+    val height: Int,
+    val thumbnailPath: String?,
+    val remoteThumbnailUrl: String?,
+    val formatLabel: String,
+)
+
+class MediaExtractorEngine(private val context: Context) {
+
+    private val initMutex = Mutex()
+    private val _status = MutableStateFlow(EngineStatus())
+    val status: StateFlow<EngineStatus> = _status.asStateFlow()
+
+    val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private val progressRegex = Regex("""\[download]\s+(\d+(?:\.\d+)?)%(?:.*?at\s+(\S+))?(?:.*?ETA\s+(\S+))?""")
+
+    private val mediaRootDir: File
+        get() = File(context.filesDir, "media").apply { mkdirs() }
+
+    private val thumbsDir: File
+        get() = File(context.filesDir, "thumbs").apply { mkdirs() }
+
+    suspend fun ensureInitialized(): EngineStatus = withContext(Dispatchers.IO) {
+        initMutex.withLock {
+            if (_status.value.ytDlpReady) return@withContext _status.value
+
+            var ytReady = false
+            var ffReady = false
+            var ariaReady = false
+            var err: String? = null
+            var ver = ""
+
+            try {
+                YoutubeDL.getInstance().init(context)
+                ytReady = true
+                ver = runCatching { YoutubeDL.getInstance().version(context).orEmpty() }.getOrDefault("")
+            } catch (t: Throwable) {
+                err = "yt-dlp init failed: ${t.message ?: t.javaClass.simpleName}"
+            }
+
+            if (ytReady) {
+                ffReady = runCatching {
+                    FFmpeg.getInstance().init(context)
+                    true
+                }.getOrDefault(false)
+
+                ariaReady = runCatching {
+                    Aria2c.getInstance().init(context)
+                    true
+                }.getOrDefault(false)
+            }
+
+            val newStatus = EngineStatus(
+                ytDlpReady = ytReady,
+                ffmpegReady = ffReady,
+                aria2cReady = ariaReady,
+                ytDlpVersion = ver,
+                initError = err,
+            )
+            _status.value = newStatus
+            newStatus
+        }
+    }
+
+    suspend fun updateYtDlp(channelName: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val st = ensureInitialized()
+            check(st.ytDlpReady) { st.initError ?: "yt-dlp engine is not ready" }
+            val channel = if (channelName.equals("nightly", ignoreCase = true)) {
+                YoutubeDL.UpdateChannel.NIGHTLY
+            } else {
+                YoutubeDL.UpdateChannel.STABLE
+            }
+            val result = YoutubeDL.getInstance().updateYoutubeDL(context, channel)
+            val newVersion = runCatching { YoutubeDL.getInstance().version(context).orEmpty() }.getOrDefault("")
+            _status.value = _status.value.copy(ytDlpVersion = newVersion)
+            when (result) {
+                YoutubeDL.UpdateStatus.DONE -> "Updated to $newVersion"
+                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Already up to date ($newVersion)"
+                else -> "Update check finished ($newVersion)"
+            }
+        }
+    }
+
+    fun cancelProcess(processId: String) {
+        runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+    }
+
+    /**
+     * Probes either a direct file URL or runs yt-dlp --dump-single-json to fetch rich metadata,
+     * thumbnails, playlist entries, and all selectable video/audio formats.
+     */
+    suspend fun fetchInfo(
+        rawUrl: String,
+        cookiesFilePath: String = "",
+    ): Result<ExtractedMediaInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            val extracted = UrlUtils.extractFirstUrl(rawUrl) ?: rawUrl.trim()
+            require(UrlUtils.isValidHttpUrl(extracted)) { "Please enter a valid http/https URL" }
+            val resolved = if (UrlUtils.isInstagramShareRedirect(extracted)) {
+                resolveInstagramRedirect(extracted) ?: extracted
+            } else extracted
+            val url = UrlUtils.normalizeUrl(resolved)
+            val platform = UrlUtils.detectPlatform(url)
+            val isIg = UrlUtils.isInstagramUrl(url)
+
+            // Fast path for obvious direct files (pdf, mp4, jpg, apk, zip, etc.)
+            if (UrlUtils.isLikelyDirectFile(url)) {
+                probeDirectUrl(url, platform)?.let { return@runCatching it }
+            }
+
+            // Try yt-dlp extraction (works on 1,000+ sites: YouTube, Instagram, TikTok, X, Reddit, SoundCloud, Vimeo, etc.)
+            val st = ensureInitialized()
+            if (st.ytDlpReady) {
+                val ytdlpResult = runCatching { fetchWithYtDlp(url, platform, cookiesFilePath) }
+                if (ytdlpResult.isSuccess) return@runCatching ytdlpResult.getOrThrow()
+
+                // Fallback for Instagram photo posts or rate-limited public embeds
+                if (isIg) {
+                    probeInstagramEmbedFallback(url, platform)?.let { return@runCatching it }
+                }
+
+                // Fallback: maybe it's a direct media URL without extension, or a plain webpage with og:video
+                probeDirectUrl(url, platform)?.let { return@runCatching it }
+                probeHtmlMediaFallback(url, platform)?.let { return@runCatching it }
+
+                val rawErr = ytdlpResult.exceptionOrNull()?.message.orEmpty()
+                if (isIg && (rawErr.contains("login", true) || rawErr.contains("cookies", true) ||
+                        rawErr.contains("rate-limit", true) || rawErr.contains("empty media", true))
+                ) {
+                    throw IllegalStateException("Instagram asked for login/cookies. Tap \"Sign in to Instagram\" below (or in Settings) to download Reels, Stories & private posts.")
+                }
+                throw ytdlpResult.exceptionOrNull() ?: IllegalStateException("Could not extract media from link")
+            } else {
+                if (isIg) probeInstagramEmbedFallback(url, platform)?.let { return@runCatching it }
+                probeDirectUrl(url, platform)?.let { return@runCatching it }
+                probeHtmlMediaFallback(url, platform)?.let { return@runCatching it }
+                throw IllegalStateException(st.initError ?: "yt-dlp is initializing, please try again")
+            }
+        }
+    }
+
+    private fun resolveInstagramRedirect(shareUrl: String): String? {
+        return runCatching {
+            val req = Request.Builder()
+                .url(shareUrl)
+                .header("User-Agent", USER_AGENT)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val finalUrl = resp.request.url.toString()
+                if (finalUrl.startsWith("http") && !UrlUtils.isInstagramShareRedirect(finalUrl)) {
+                    UrlUtils.normalizeUrl(finalUrl)
+                } else null
+            }
+        }.getOrNull()
+    }
+
+    private fun fetchWithYtDlp(
+        url: String,
+        platform: String,
+        cookiesFilePath: String,
+    ): ExtractedMediaInfo {
+        val request = YoutubeDLRequest(url).apply {
+            addOption("--dump-single-json")
+            addOption("--no-warnings")
+            addOption("--skip-download")
+            addOption("--flat-playlist")
+            if (cookiesFilePath.isNotBlank() && File(cookiesFilePath).exists()) {
+                addOption("--cookies", cookiesFilePath)
+            }
+        }
+        val response = YoutubeDL.getInstance().execute(request, "info_${System.currentTimeMillis()}", null)
+        val out = response.out.trim()
+        val jsonStart = out.indexOf('{')
+        check(jsonStart >= 0) { "No metadata returned by yt-dlp" }
+        val json = JSONObject(out.substring(jsonStart))
+
+        val type = json.optString("_type", "")
+        val extractorKey = json.optString("extractor_key", "").lowercase(Locale.ROOT)
+        val isYouTube = extractorKey.contains("youtube") || platform.contains("YouTube", ignoreCase = true)
+        val entriesArr = json.optJSONArray("entries")
+        if (type == "playlist" && entriesArr != null && entriesArr.length() > 0) {
+            val entries = mutableListOf<PlaylistEntry>()
+            for (i in 0 until entriesArr.length()) {
+                val e = entriesArr.optJSONObject(i) ?: continue
+                val rawEntryUrl = e.optString("webpage_url").ifBlank { e.optString("url") }
+                val normalized = when {
+                    rawEntryUrl.startsWith("http") -> rawEntryUrl
+                    isYouTube && rawEntryUrl.isNotBlank() -> "https://www.youtube.com/watch?v=$rawEntryUrl"
+                    else -> extractBestThumbnail(e)
+                }
+                if (normalized.isBlank()) continue
+                entries.add(
+                    PlaylistEntry(
+                        id = e.optString("id", i.toString()),
+                        title = e.optString("title", if (UrlUtils.isInstagramUrl(url)) "Slide ${i + 1}" else "Item ${i + 1}"),
+                        url = normalized,
+                        uploader = e.optString("uploader").ifBlank { e.optString("channel") },
+                        durationSec = e.optLong("duration", 0L),
+                        thumbnailUrl = extractBestThumbnail(e),
+                    )
+                )
+            }
+            if (entries.isNotEmpty()) {
+                return ExtractedMediaInfo(
+                    url = url,
+                    title = json.optString("title", if (UrlUtils.isInstagramUrl(url)) "Instagram Carousel" else "$platform Playlist"),
+                    uploader = json.optString("uploader").ifBlank { json.optString("channel") },
+                    platform = platform,
+                    description = json.optString("description", ""),
+                    thumbnailUrl = extractBestThumbnail(json).ifBlank { entries.firstOrNull()?.thumbnailUrl.orEmpty() },
+                    isPlaylist = true,
+                    playlistEntries = entries,
+                )
+            }
+        }
+
+        val formatsArr = json.optJSONArray("formats")
+        val formatOptions = mutableListOf<MediaFormatOption>()
+        if (formatsArr != null) {
+            for (i in 0 until formatsArr.length()) {
+                val f = formatsArr.optJSONObject(i) ?: continue
+                val formatId = f.optString("format_id")
+                val ext = f.optString("ext", "mp4")
+                if (formatId.isBlank() || ext == "mhtml") continue
+                val vcodec = f.optString("vcodec", "none")
+                val acodec = f.optString("acodec", "none")
+                val hasVideo = vcodec != "none" && vcodec.isNotBlank()
+                val hasAudio = acodec != "none" && acodec.isNotBlank()
+                if (!hasVideo && !hasAudio) continue
+
+                val height = f.optInt("height", 0)
+                val width = f.optInt("width", 0)
+                val fps = f.optInt("fps", 0)
+                val tbr = f.optDouble("tbr", f.optDouble("abr", 0.0))
+                val size = f.optLong("filesize", f.optLong("filesize_approx", 0L))
+                val resolution = if (hasVideo && height > 0) "${height}p" + (if (fps > 30) "$fps" else "")
+                else if (hasVideo && width > 0) "${width}x$height"
+                else "Audio"
+
+                val label = when {
+                    hasVideo && hasAudio -> "$resolution • $ext (merged)"
+                    hasVideo -> "$resolution • $ext (video+auto audio)"
+                    else -> {
+                        val abr = f.optInt("abr", tbr.toInt())
+                        if (abr > 0) "${abr} kbps • $ext" else "$ext audio"
+                    }
+                }
+                formatOptions.add(
+                    MediaFormatOption(
+                        formatId = formatId,
+                        ext = ext,
+                        label = label,
+                        resolution = resolution,
+                        vcodec = if (hasVideo) vcodec.substringBefore('.') else "",
+                        acodec = if (hasAudio) acodec.substringBefore('.') else "",
+                        fps = fps,
+                        tbrKbps = tbr,
+                        filesizeBytes = size,
+                        isAudioOnly = !hasVideo && hasAudio,
+                        isVideoOnly = hasVideo && !hasAudio,
+                        hasBoth = hasVideo && hasAudio,
+                    )
+                )
+            }
+        }
+
+        val sortedFormats = formatOptions
+            .sortedWith(
+                compareByDescending<MediaFormatOption> { it.isAudioOnly.not() }
+                    .thenByDescending { parseResolutionHeight(it.resolution) }
+                    .thenByDescending { it.tbrKbps }
+            )
+
+        return ExtractedMediaInfo(
+            url = json.optString("webpage_url").ifBlank { url },
+            title = json.optString("title", "Untitled Media"),
+            uploader = json.optString("uploader").ifBlank { json.optString("channel") },
+            platform = json.optString("extractor_key").ifBlank { platform },
+            description = json.optString("description", "").take(600),
+            durationSec = json.optLong("duration", 0L),
+            thumbnailUrl = extractBestThumbnail(json),
+            isPlaylist = false,
+            formats = sortedFormats,
+        )
+    }
+
+    private fun extractBestThumbnail(json: JSONObject): String {
+        val direct = json.optString("thumbnail")
+        if (direct.startsWith("http")) return direct
+        val arr = json.optJSONArray("thumbnails") ?: return ""
+        for (i in arr.length() - 1 downTo 0) {
+            val u = arr.optJSONObject(i)?.optString("url").orEmpty()
+            if (u.startsWith("http")) return u
+        }
+        return ""
+    }
+
+    private fun parseResolutionHeight(res: String): Int =
+        Regex("""(\d+)p""").find(res)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+
+    private fun probeDirectUrl(url: String, platform: String): ExtractedMediaInfo? {
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .head()
+                .header("User-Agent", USER_AGENT)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val mime = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val isDirectMime = mime.startsWith("video/") ||
+                    mime.startsWith("audio/") ||
+                    mime.startsWith("image/") ||
+                    mime == "application/pdf" ||
+                    mime == "application/zip" ||
+                    mime == "application/octet-stream" ||
+                    mime == "application/vnd.android.package-archive"
+                if (!isDirectMime && !UrlUtils.isLikelyDirectFile(url)) return null
+
+                val length = resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                val name = url.substringAfterLast('/').substringBefore('?').ifBlank { "Downloaded File" }
+                ExtractedMediaInfo(
+                    url = url,
+                    title = name,
+                    platform = platform,
+                    isDirectFile = true,
+                    directMimeType = mime.ifBlank { guessMimeFromUrl(url) },
+                    directFileSizeBytes = length,
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun probeInstagramEmbedFallback(url: String, platform: String): ExtractedMediaInfo? {
+        val shortcode = UrlUtils.extractInstagramShortcode(url) ?: return null
+        val embedUrl = "https://www.instagram.com/p/$shortcode/embed/captioned/"
+        return runCatching {
+            val req = Request.Builder()
+                .url(embedUrl)
+                .header("User-Agent", USER_AGENT)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val html = resp.body?.string()?.take(400_000) ?: return null
+
+                fun unescapeIg(s: String): String = s
+                    .replace("\\/", "/")
+                    .replace("\\u0026", "&")
+                    .replace("&amp;", "&")
+
+                val videoUrl = Regex(""""video_url"\s*:\s*"(https?:[^"]+)"""").find(html)
+                    ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+                val displayUrl = Regex(""""display_url"\s*:\s*"(https?:[^"]+)"""").find(html)
+                    ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+                    ?: Regex("""class=["']EmbeddedMediaImage["'][^>]+src=["'](https?://[^"']+)["']""")
+                        .find(html)?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+                val mediaUrl = videoUrl ?: displayUrl ?: return null
+
+                val username = Regex("""class=["']UsernameText["'][^>]*>([^<]+)<""").find(html)
+                    ?.groupValues?.getOrNull(1)?.let(::decodeHtmlEntities).orEmpty()
+                val title = if (username.isNotBlank()) "Instagram by @$username ($shortcode)"
+                else "Instagram $shortcode"
+
+                ExtractedMediaInfo(
+                    url = mediaUrl,
+                    title = title,
+                    uploader = username,
+                    platform = platform,
+                    thumbnailUrl = displayUrl ?: mediaUrl,
+                    isDirectFile = true,
+                    directMimeType = if (videoUrl != null) "video/mp4" else "image/jpeg",
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun probeHtmlMediaFallback(url: String, platform: String): ExtractedMediaInfo? {
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", USER_AGENT)
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val ct = resp.header("Content-Type").orEmpty()
+                if (!ct.contains("text/html", ignoreCase = true)) return null
+                val html = resp.body?.string()?.take(250_000) ?: return null
+
+                val title = Regex("""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)
+                    ?: Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
+                        .find(html)?.groupValues?.getOrNull(1)
+                    ?: platform
+
+                val mediaUrl = Regex("""<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)
+                    ?: Regex("""<(?:video|audio|source)[^>]+src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+                        .find(html)?.groupValues?.getOrNull(1)
+                    ?: Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                        .find(html)?.groupValues?.getOrNull(1)
+                    ?: return null
+
+                val thumb = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1).orEmpty()
+
+                ExtractedMediaInfo(
+                    url = mediaUrl,
+                    title = decodeHtmlEntities(title),
+                    platform = platform,
+                    thumbnailUrl = thumb,
+                    isDirectFile = true,
+                    directMimeType = guessMimeFromUrl(mediaUrl),
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun decodeHtmlEntities(s: String): String = s
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .trim()
+
+    suspend fun download(
+        url: String,
+        processId: String,
+        options: DownloadRequestOptions,
+        onProgress: (percent: Int, speed: String, eta: String, stage: String) -> Unit,
+    ): DownloadOutcome = withContext(Dispatchers.IO) {
+        val extracted = UrlUtils.extractFirstUrl(url) ?: url.trim()
+        val resolved = if (UrlUtils.isInstagramShareRedirect(extracted)) {
+            resolveInstagramRedirect(extracted) ?: extracted
+        } else extracted
+        val cleanUrl = UrlUtils.normalizeUrl(resolved)
+        val isIg = UrlUtils.isInstagramUrl(cleanUrl)
+        val isObviousDirect = options.mode == DownloadMode.DIRECT || UrlUtils.isLikelyDirectFile(cleanUrl)
+
+        if (isObviousDirect) {
+            return@withContext downloadDirectFile(cleanUrl, options, onProgress)
+        }
+
+        val st = ensureInitialized()
+        if (!st.ytDlpReady) {
+            if (isIg) {
+                probeInstagramEmbedFallback(cleanUrl, "Instagram")?.let { probed ->
+                    return@withContext downloadDirectFile(
+                        probed.url,
+                        options.copy(expectedTitle = probed.title, expectedUploader = probed.uploader, expectedThumbnailUrl = probed.thumbnailUrl),
+                        onProgress,
+                    )
+                }
+            }
+            return@withContext downloadDirectFile(cleanUrl, options, onProgress)
+        }
+
+        val ytdlpTry = runCatching {
+            downloadWithYtDlp(cleanUrl, processId, options, st, onProgress)
+        }
+        if (ytdlpTry.isSuccess) return@withContext ytdlpTry.getOrThrow()
+
+        val err = ytdlpTry.exceptionOrNull()
+        if (err is YoutubeDL.CanceledException) throw err
+
+        // Fallback: Instagram embed (handles photo posts & rate-limited public reels), direct HTTP, or HTML og:video/og:image
+        val directFallback = runCatching {
+            val platform = UrlUtils.detectPlatform(cleanUrl)
+            val probed = (if (isIg) probeInstagramEmbedFallback(cleanUrl, platform) else null)
+                ?: probeDirectUrl(cleanUrl, platform)
+                ?: probeHtmlMediaFallback(cleanUrl, platform)
+            if (probed != null) {
+                downloadDirectFile(
+                    probed.url,
+                    options.copy(
+                        expectedTitle = probed.title,
+                        expectedUploader = probed.uploader.ifBlank { options.expectedUploader },
+                        expectedThumbnailUrl = probed.thumbnailUrl.ifBlank { options.expectedThumbnailUrl },
+                    ),
+                    onProgress,
+                )
+            } else {
+                val rawErr = err?.message.orEmpty()
+                if (isIg && (rawErr.contains("login", true) || rawErr.contains("cookies", true) ||
+                        rawErr.contains("rate-limit", true) || rawErr.contains("empty media", true))
+                ) {
+                    throw IllegalStateException("Instagram requires login/cookies. Open Settings → Sign in to Instagram, then retry.")
+                }
+                throw err ?: IllegalStateException("Download failed")
+            }
+        }
+        directFallback.getOrElse { throw (err ?: it) }
+    }
+
+    private fun downloadWithYtDlp(
+        url: String,
+        processId: String,
+        options: DownloadRequestOptions,
+        engineStatus: EngineStatus,
+        onProgress: (percent: Int, speed: String, eta: String, stage: String) -> Unit,
+    ): DownloadOutcome {
+        val jobDir = File(mediaRootDir, "job_${System.currentTimeMillis()}_${(100..999).random()}").apply { mkdirs() }
+        val outputTemplate = File(jobDir, "%(title).90B [%(id)s].%(ext)s").absolutePath
+
+        val request = YoutubeDLRequest(url).apply {
+            addOption("-o", outputTemplate)
+            addOption("--no-mtime")
+            addOption("--no-playlist")
+            addOption("--newline")
+            addOption("--no-warnings")
+            addOption("--print", "after_move:filepath")
+
+            if (options.cookiesFilePath.isNotBlank() && File(options.cookiesFilePath).exists()) {
+                addOption("--cookies", options.cookiesFilePath)
+            }
+
+            if (options.useAria2c && engineStatus.aria2cReady) {
+                addOption("--downloader", "libaria2c.so")
+                addOption("--external-downloader-args", "aria2c:--summary-interval=1")
+            }
+
+            when (options.mode) {
+                DownloadMode.AUDIO -> {
+                    addOption("-x")
+                    addOption("--audio-format", options.audioFormat.lowercase(Locale.ROOT))
+                    if (options.audioFormat.lowercase(Locale.ROOT) != "flac") {
+                        addOption("--audio-quality", "${options.audioBitrateKbps}K")
+                    }
+                    addOption("-f", "bestaudio/best")
+                }
+
+                DownloadMode.CUSTOM -> {
+                    val sel = options.customFormatSelector?.trim().orEmpty()
+                    if (sel.isNotBlank()) {
+                        // Auto-append bestaudio merge if user picked a video-only format id
+                        if (sel.contains("+") || sel.contains("/")) {
+                            addOption("-f", sel)
+                        } else {
+                            addOption("-f", "$sel+bestaudio/$sel/best")
+                        }
+                        if (engineStatus.ffmpegReady) {
+                            addOption("--merge-output-format", "mp4")
+                        }
+                    } else {
+                        addOption("-f", "bestvideo*+bestaudio/best")
+                    }
+                }
+
+                DownloadMode.VIDEO, DownloadMode.DIRECT -> {
+                    val maxH = options.videoMaxHeight
+                    val selector = if (maxH != null && maxH > 0) {
+                        "bv*[height<=${maxH}][ext=mp4]+ba[ext=m4a]/bv*[height<=${maxH}]+ba/b[height<=${maxH}]/best"
+                    } else {
+                        "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best"
+                    }
+                    addOption("-f", selector)
+                    if (engineStatus.ffmpegReady) {
+                        addOption("--merge-output-format", "mp4")
+                    }
+                }
+            }
+
+            if (options.embedMetadata && engineStatus.ffmpegReady) {
+                addOption("--embed-metadata")
+            }
+            if (options.embedThumbnail && engineStatus.ffmpegReady) {
+                addOption("--embed-thumbnail")
+                addOption("--convert-thumbnails", "jpg")
+            }
+            if (options.downloadSubtitles) {
+                addOption("--write-subs")
+                addOption("--write-auto-subs")
+                addOption("--sub-langs", options.subtitleLang.ifBlank { "en" })
+                if (options.mode == DownloadMode.VIDEO && engineStatus.ffmpegReady) {
+                    addOption("--embed-subs")
+                }
+            }
+            if (options.sponsorBlock && engineStatus.ffmpegReady) {
+                addOption("--sponsorblock-remove", "sponsor,intro,outro,selfpromo")
+            }
+
+            // Extra user-defined yt-dlp flags (Seal-style power user feature)
+            if (options.customArgs.isNotBlank()) {
+                splitShellArgs(options.customArgs).forEach { addOption(it) }
+            }
+        }
+
+        onProgress(0, "", "", "Extracting link...")
+
+        var lastPrintedPath: String? = null
+        val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+            val pct = progress.toInt().coerceIn(0, 100)
+            var speed = ""
+            var eta = if (etaInSeconds > 0) "${etaInSeconds}s" else ""
+            val m = progressRegex.find(line)
+            if (m != null) {
+                speed = m.groupValues.getOrNull(2).orEmpty()
+                if (eta.isBlank()) eta = m.groupValues.getOrNull(3).orEmpty()
+            }
+            val stage = when {
+                line.contains("[ExtractAudio]", ignoreCase = true) -> "Extracting audio..."
+                line.contains("[Merger]", ignoreCase = true) -> "Merging video & audio..."
+                line.contains("[EmbedThumbnail]", ignoreCase = true) -> "Embedding artwork..."
+                line.contains("[Metadata]", ignoreCase = true) -> "Writing tags..."
+                line.contains("[SponsorBlock]", ignoreCase = true) -> "Trimming sponsors..."
+                else -> "Downloading..."
+            }
+            if (line.startsWith(jobDir.absolutePath)) {
+                lastPrintedPath = line.trim()
+            }
+            onProgress(pct, speed, eta, stage)
+        }
+
+        val candidates = jobDir.walkTopDown()
+            .filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && !it.name.endsWith(".temp") }
+            .filter { it.extension.lowercase(Locale.ROOT) !in setOf("jpg", "jpeg", "png", "webp", "vtt", "srt", "json") }
+            .toList()
+
+        val resultFile = lastPrintedPath?.let { File(it) }?.takeIf { it.exists() }
+            ?: candidates.maxByOrNull { it.length() }
+            ?: jobDir.walkTopDown().filter { it.isFile && !it.name.endsWith(".part") }.maxByOrNull { it.length() }
+            ?: throw IllegalStateException("Download completed but output file was not found. ${response.err.take(200)}")
+
+        // Move to permanent flat folder for clean paths
+        val finalName = UrlUtils.sanitizeFileName(resultFile.nameWithoutExtension) + "." + resultFile.extension.lowercase(Locale.ROOT)
+        var finalFile = File(mediaRootDir, finalName)
+        if (finalFile.exists()) {
+            finalFile = File(mediaRootDir, "${finalFile.nameWithoutExtension}_${System.currentTimeMillis()}.${finalFile.extension}")
+        }
+        resultFile.copyTo(finalFile, overwrite = true)
+
+        // Check if thumbnail file was saved alongside
+        val localThumbFile = jobDir.walkTopDown()
+            .firstOrNull { it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("jpg", "jpeg", "png", "webp") }
+        val savedThumbPath = when {
+            localThumbFile != null -> {
+                val t = File(thumbsDir, "thumb_${System.currentTimeMillis()}.${localThumbFile.extension}")
+                runCatching { localThumbFile.copyTo(t, overwrite = true); t.absolutePath }.getOrNull()
+            }
+            !options.expectedThumbnailUrl.isNullOrBlank() -> downloadThumbnail(options.expectedThumbnailUrl)
+            else -> null
+        }
+
+        jobDir.deleteRecursively()
+
+        val itemType = if (options.mode == DownloadMode.AUDIO) ItemType.AUDIO
+        else UrlUtils.itemTypeFromExtension(finalFile.extension)
+
+        val meta = readLocalMediaMeta(finalFile, itemType)
+        val thumbFinal = savedThumbPath ?: meta.extractedThumbPath
+
+        val prettyTitle = options.expectedTitle?.takeIf { it.isNotBlank() }
+            ?: finalFile.nameWithoutExtension.replace(Regex("""\s\[[A-Za-z0-9_-]{6,15}]$"""), "")
+
+        val fmtLabel = options.formatLabel.ifBlank {
+            if (itemType == ItemType.AUDIO) "${finalFile.extension.uppercase()} • ${options.audioBitrateKbps}k"
+            else "${options.videoMaxHeight?.let { "${it}p" } ?: "Best"} • ${finalFile.extension.uppercase()}"
+        }
+
+        return DownloadOutcome(
+            file = finalFile,
+            title = prettyTitle,
+            uploader = options.expectedUploader.orEmpty(),
+            itemType = itemType,
+            mimeType = guessMimeFromExtension(finalFile.extension),
+            durationMs = if (meta.durationMs > 0) meta.durationMs else options.expectedDurationMs,
+            width = meta.width,
+            height = meta.height,
+            thumbnailPath = thumbFinal,
+            remoteThumbnailUrl = options.expectedThumbnailUrl,
+            formatLabel = fmtLabel,
+        )
+    }
+
+    private fun downloadDirectFile(
+        url: String,
+        options: DownloadRequestOptions,
+        onProgress: (percent: Int, speed: String, eta: String, stage: String) -> Unit,
+    ): DownloadOutcome {
+        onProgress(0, "", "", "Connecting...")
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} while downloading direct link")
+            val body = resp.body ?: throw IllegalStateException("Empty response body")
+            val total = body.contentLength()
+            val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val extFromMime = MimeTypeMap.getSingleton().getExtensionFromMimeType(contentType)
+            val ext = UrlUtils.guessDirectExtension(url) ?: extFromMime ?: "bin"
+
+            val rawTitle = options.expectedTitle?.takeIf { it.isNotBlank() }
+                ?: url.substringAfterLast('/').substringBefore('?').substringBeforeLast('.').ifBlank { "ShareVault_${System.currentTimeMillis()}" }
+            val safeName = UrlUtils.sanitizeFileName(rawTitle) + "." + ext.lowercase(Locale.ROOT)
+            var outFile = File(mediaRootDir, safeName)
+            if (outFile.exists()) {
+                outFile = File(mediaRootDir, "${outFile.nameWithoutExtension}_${System.currentTimeMillis()}.$ext")
+            }
+
+            body.byteStream().use { input ->
+                FileOutputStream(outFile).use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    var read: Int
+                    var downloaded = 0L
+                    var lastEmit = 0L
+                    val startTime = System.currentTimeMillis()
+                    while (input.read(buffer).also { read = it } != -1) {
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmit > 250L) {
+                            lastEmit = now
+                            val elapsedSec = ((now - startTime) / 1000.0).coerceAtLeast(0.1)
+                            val bps = (downloaded / elapsedSec).toLong()
+                            val speed = "${UrlUtils.formatBytes(bps)}/s"
+                            val pct = if (total > 0) ((downloaded * 100) / total).toInt().coerceIn(0, 99) else 0
+                            val eta = if (total > 0 && bps > 0) "${((total - downloaded) / bps)}s" else ""
+                            onProgress(pct, speed, eta, "Downloading...")
+                        }
+                    }
+                }
+            }
+
+            val itemType = when {
+                contentType.isNotBlank() && contentType != "application/octet-stream" -> UrlUtils.itemTypeFromMime(contentType)
+                else -> UrlUtils.itemTypeFromExtension(ext)
+            }
+            val meta = readLocalMediaMeta(outFile, itemType)
+            val savedThumb = when {
+                itemType == ItemType.IMAGE -> outFile.absolutePath
+                !options.expectedThumbnailUrl.isNullOrBlank() -> downloadThumbnail(options.expectedThumbnailUrl)
+                else -> meta.extractedThumbPath
+            }
+
+            return DownloadOutcome(
+                file = outFile,
+                title = rawTitle,
+                uploader = options.expectedUploader.orEmpty(),
+                itemType = itemType,
+                mimeType = contentType.ifBlank { guessMimeFromExtension(ext) },
+                durationMs = meta.durationMs,
+                width = meta.width,
+                height = meta.height,
+                thumbnailPath = savedThumb,
+                remoteThumbnailUrl = options.expectedThumbnailUrl,
+                formatLabel = "DIRECT • ${ext.uppercase()}",
+            )
+        }
+    }
+
+    private fun downloadThumbnail(url: String): String? {
+        return runCatching {
+            val req = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val bytes = resp.body?.bytes() ?: return null
+                val out = File(thumbsDir, "thumb_${System.currentTimeMillis()}.jpg")
+                out.writeBytes(bytes)
+                out.absolutePath
+            }
+        }.getOrNull()
+    }
+
+    private data class LocalMeta(
+        val durationMs: Long = 0L,
+        val width: Int = 0,
+        val height: Int = 0,
+        val extractedThumbPath: String? = null,
+    )
+
+    private fun readLocalMediaMeta(file: File, type: ItemType): LocalMeta {
+        if (type != ItemType.VIDEO && type != ItemType.AUDIO) return LocalMeta()
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            var thumbPath: String? = null
+            if (type == ItemType.VIDEO) {
+                val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (frame != null) {
+                    val out = File(thumbsDir, "vthumb_${System.currentTimeMillis()}.jpg")
+                    FileOutputStream(out).use { fos -> frame.compress(Bitmap.CompressFormat.JPEG, 82, fos) }
+                    frame.recycle()
+                    thumbPath = out.absolutePath
+                }
+            } else if (type == ItemType.AUDIO) {
+                val art = retriever.embeddedPicture
+                if (art != null) {
+                    val out = File(thumbsDir, "athumb_${System.currentTimeMillis()}.jpg")
+                    out.writeBytes(art)
+                    thumbPath = out.absolutePath
+                }
+            }
+            LocalMeta(duration, width, height, thumbPath)
+        } catch (_: Throwable) {
+            LocalMeta()
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun splitShellArgs(raw: String): List<String> {
+        val out = mutableListOf<String>()
+        val matcher = Regex("""[^\s"']+|"([^"]*)"|'([^']*)'""").findAll(raw)
+        for (m in matcher) {
+            out.add(m.groupValues[1].ifEmpty { m.groupValues[2].ifEmpty { m.value } })
+        }
+        return out
+    }
+
+    private fun guessMimeFromUrl(url: String): String =
+        guessMimeFromExtension(UrlUtils.guessDirectExtension(url).orEmpty())
+
+    private fun guessMimeFromExtension(ext: String): String {
+        val e = ext.lowercase(Locale.ROOT).trimStart('.')
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(e) ?: when (e) {
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "opus" -> "audio/opus"
+            "flac" -> "audio/flac"
+            "webm" -> "video/webm"
+            "mkv" -> "video/x-matroska"
+            "mp4" -> "video/mp4"
+            "pdf" -> "application/pdf"
+            "apk" -> "application/vnd.android.package-archive"
+            else -> "application/octet-stream"
+        }
+    }
+
+    companion object {
+        const val USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36 ShareVault/3.0"
+    }
+}

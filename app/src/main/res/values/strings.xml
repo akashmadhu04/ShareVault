@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">ShareVault</string>
+    <string name="share_sheet_label">Download with ShareVault</string>
+</resources>
