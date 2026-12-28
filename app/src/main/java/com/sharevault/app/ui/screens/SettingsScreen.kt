@@ -101,7 +101,7 @@ fun SettingsScreen(
         item {
             Column {
                 Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold)
-                Text("ShareVault v3.0.0 • Seal + YMusic engine", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("ShareVault v3.0.1 • yt-dlp 2026.12.12", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
 

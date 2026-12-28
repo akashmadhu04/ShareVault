@@ -71,7 +71,11 @@ class SmartDownloadWorker(
             useAria2c = settings.useAria2c,
             exportToMediaStore = exportToGallery,
             customArgs = settings.customYtDlpArgs,
-            cookiesFilePath = settings.cookiesFilePath,
+            cookiesFilePath = settings.cookiesFilePath.ifBlank {
+                java.io.File(applicationContext.filesDir, "cookies.txt")
+                    .takeIf { it.exists() && it.length() > 0L }?.absolutePath.orEmpty()
+            },
+            instagramUserAgent = settings.instagramUserAgent,
             expectedTitle = item.title.takeUnless { it.startsWith("http") || it == "Fetching..." },
             expectedUploader = item.uploader,
             expectedThumbnailUrl = item.remoteThumbnailUrl,

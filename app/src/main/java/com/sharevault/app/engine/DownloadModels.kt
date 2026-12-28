@@ -60,6 +60,7 @@ data class DownloadRequestOptions(
     val extraTagsCsv: String = "",
     val customArgs: String = "",
     val cookiesFilePath: String = "",
+    val instagramUserAgent: String = "",
     val expectedTitle: String? = null,
     val expectedUploader: String? = null,
     val expectedThumbnailUrl: String? = null,

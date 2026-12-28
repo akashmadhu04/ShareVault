@@ -51,6 +51,11 @@ class MediaExtractorEngine(private val context: Context) {
         .followSslRedirects(true)
         .build()
 
+    private val noRedirectClient: OkHttpClient = httpClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
     private val progressRegex = Regex("""\[download]\s+(\d+(?:\.\d+)?)%(?:.*?at\s+(\S+))?(?:.*?ETA\s+(\S+))?""")
 
     private val mediaRootDir: File
@@ -73,6 +78,19 @@ class MediaExtractorEngine(private val context: Context) {
                 YoutubeDL.getInstance().init(context)
                 ytReady = true
                 ver = runCatching { YoutubeDL.getInstance().version(context).orEmpty() }.getOrDefault("")
+                // Upgrade users migrating from v3.0.0 whose on-disk yt-dlp binary is still 2025.11.12
+                if (ver.isBlank() || ver < "2026.12.01") {
+                    runCatching {
+                        val ytdlpBin = File(context.noBackupFilesDir, "youtubedl-android/yt-dlp/yt-dlp")
+                        if (ytdlpBin.parentFile?.exists() == true) {
+                            context.resources.openRawResource(com.sharevault.app.R.raw.ytdlp).use { input ->
+                                FileOutputStream(ytdlpBin).use { output -> input.copyTo(output) }
+                            }
+                            ytdlpBin.setExecutable(true, true)
+                            ver = runCatching { YoutubeDL.getInstance().version(context).orEmpty() }.getOrDefault("2026.12.12")
+                        }
+                    }
+                }
             } catch (t: Throwable) {
                 err = "yt-dlp init failed: ${t.message ?: t.javaClass.simpleName}"
             }
@@ -132,6 +150,7 @@ class MediaExtractorEngine(private val context: Context) {
     suspend fun fetchInfo(
         rawUrl: String,
         cookiesFilePath: String = "",
+        instagramUserAgent: String = "",
     ): Result<ExtractedMediaInfo> = withContext(Dispatchers.IO) {
         runCatching {
             val extracted = UrlUtils.extractFirstUrl(rawUrl) ?: rawUrl.trim()
@@ -142,55 +161,83 @@ class MediaExtractorEngine(private val context: Context) {
             val url = UrlUtils.normalizeUrl(resolved)
             val platform = UrlUtils.detectPlatform(url)
             val isIg = UrlUtils.isInstagramUrl(url)
+            val effectiveCookies = resolveEffectiveCookies(cookiesFilePath)
 
             // Fast path for obvious direct files (pdf, mp4, jpg, apk, zip, etc.)
             if (UrlUtils.isLikelyDirectFile(url)) {
                 probeDirectUrl(url, platform)?.let { return@runCatching it }
             }
 
-            // Try yt-dlp extraction (works on 1,000+ sites: YouTube, Instagram, TikTok, X, Reddit, SoundCloud, Vimeo, etc.)
+            // Try yt-dlp extraction (now bundled with yt-dlp 2026.12.12!)
             val st = ensureInitialized()
+            var primaryError: Throwable? = null
             if (st.ytDlpReady) {
-                val ytdlpResult = runCatching { fetchWithYtDlp(url, platform, cookiesFilePath) }
+                val ytdlpResult = runCatching {
+                    fetchWithYtDlp(url, platform, effectiveCookies, instagramUserAgent)
+                }
                 if (ytdlpResult.isSuccess) return@runCatching ytdlpResult.getOrThrow()
-
-                // Fallback for Instagram photo posts or rate-limited public embeds
-                if (isIg) {
-                    probeInstagramEmbedFallback(url, platform)?.let { return@runCatching it }
-                }
-
-                // Fallback: maybe it's a direct media URL without extension, or a plain webpage with og:video
-                probeDirectUrl(url, platform)?.let { return@runCatching it }
-                probeHtmlMediaFallback(url, platform)?.let { return@runCatching it }
-
-                val rawErr = ytdlpResult.exceptionOrNull()?.message.orEmpty()
-                if (isIg && (rawErr.contains("login", true) || rawErr.contains("cookies", true) ||
-                        rawErr.contains("rate-limit", true) || rawErr.contains("empty media", true))
-                ) {
-                    throw IllegalStateException("Instagram asked for login/cookies. Tap \"Sign in to Instagram\" below (or in Settings) to download Reels, Stories & private posts.")
-                }
-                throw ytdlpResult.exceptionOrNull() ?: IllegalStateException("Could not extract media from link")
+                primaryError = ytdlpResult.exceptionOrNull()
             } else {
-                if (isIg) probeInstagramEmbedFallback(url, platform)?.let { return@runCatching it }
-                probeDirectUrl(url, platform)?.let { return@runCatching it }
-                probeHtmlMediaFallback(url, platform)?.let { return@runCatching it }
-                throw IllegalStateException(st.initError ?: "yt-dlp is initializing, please try again")
+                primaryError = IllegalStateException(st.initError ?: "yt-dlp is initializing, please try again")
             }
+
+            // Instagram fallback chain:
+            // 1. Authenticated /api/v1/media/{pk}/info/ (Reels, photos, AND full carousels!)
+            // 2. Upgraded /embed/captioned/ & /reel/{code}/embed/ scraper (public posts & single photos)
+            if (isIg) {
+                probeInstagramApiWithCookies(url, platform, effectiveCookies, instagramUserAgent)
+                    ?.let { return@runCatching it }
+                probeInstagramEmbedFallback(url, platform)?.let { return@runCatching it }
+            }
+
+            probeDirectUrl(url, platform)?.let { return@runCatching it }
+            probeHtmlMediaFallback(url, platform)?.let { return@runCatching it }
+
+            val rawErr = primaryError?.message.orEmpty()
+            if (isIg && (rawErr.contains("login", true) || rawErr.contains("cookies", true) ||
+                    rawErr.contains("rate-limit", true) || rawErr.contains("empty media", true) ||
+                    rawErr.contains("not available", true))
+            ) {
+                throw IllegalStateException(
+                    "Instagram requires login/cookies for this link (or anonymous rate-limit reached). Tap \"Sign in to Instagram\" below, then retry.\n\nDetail: ${rawErr.take(180)}"
+                )
+            }
+            throw primaryError ?: IllegalStateException("Could not extract media from link")
         }
+    }
+
+    private fun resolveEffectiveCookies(configured: String): String {
+        if (configured.isNotBlank() && File(configured).exists()) return configured
+        val defaultFile = File(context.filesDir, "cookies.txt")
+        return if (defaultFile.exists() && defaultFile.length() > 0L) defaultFile.absolutePath else ""
     }
 
     private fun resolveInstagramRedirect(shareUrl: String): String? {
         return runCatching {
-            val req = Request.Builder()
-                .url(shareUrl)
-                .header("User-Agent", USER_AGENT)
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                val finalUrl = resp.request.url.toString()
-                if (finalUrl.startsWith("http") && !UrlUtils.isInstagramShareRedirect(finalUrl)) {
-                    UrlUtils.normalizeUrl(finalUrl)
-                } else null
+            var current = shareUrl
+            repeat(5) {
+                val req = Request.Builder()
+                    .url(current)
+                    .header("User-Agent", DESKTOP_USER_AGENT)
+                    .build()
+                noRedirectClient.newCall(req).execute().use { resp ->
+                    val location = resp.header("Location") ?: return@use
+                    val nextUrl = if (location.startsWith("http")) location
+                    else "https://www.instagram.com$location"
+                    // Unwrap /accounts/login/?next=/reel/SHORTCODE/ immediately so we never lose the ID!
+                    if (nextUrl.contains("/accounts/login", ignoreCase = true)) {
+                        val unwrapped = UrlUtils.normalizeUrl(nextUrl)
+                        if (UrlUtils.extractInstagramShortcode(unwrapped) != null) return unwrapped
+                    }
+                    if (!UrlUtils.isInstagramShareRedirect(nextUrl) &&
+                        UrlUtils.extractInstagramShortcode(nextUrl) != null
+                    ) {
+                        return UrlUtils.normalizeUrl(nextUrl)
+                    }
+                    current = nextUrl
+                }
             }
+            UrlUtils.normalizeUrl(current).takeIf { UrlUtils.extractInstagramShortcode(it) != null }
         }.getOrNull()
     }
 
@@ -198,7 +245,9 @@ class MediaExtractorEngine(private val context: Context) {
         url: String,
         platform: String,
         cookiesFilePath: String,
+        instagramUserAgent: String,
     ): ExtractedMediaInfo {
+        val isIg = UrlUtils.isInstagramUrl(url)
         val request = YoutubeDLRequest(url).apply {
             addOption("--dump-single-json")
             addOption("--no-warnings")
@@ -206,6 +255,13 @@ class MediaExtractorEngine(private val context: Context) {
             addOption("--flat-playlist")
             if (cookiesFilePath.isNotBlank() && File(cookiesFilePath).exists()) {
                 addOption("--cookies", cookiesFilePath)
+            }
+            if (isIg) {
+                addOption("--referer", "https://www.instagram.com/")
+                if (instagramUserAgent.isNotBlank()) {
+                    addOption("--user-agent", instagramUserAgent)
+                }
+                addOption("--add-header", "X-IG-App-ID:936619743392459")
             }
         }
         val response = YoutubeDL.getInstance().execute(request, "info_${System.currentTimeMillis()}", null)
@@ -371,54 +427,192 @@ class MediaExtractorEngine(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun probeInstagramEmbedFallback(url: String, platform: String): ExtractedMediaInfo? {
+    private fun readCookiesForInstagram(cookiesFilePath: String): Map<String, String> {
+        val path = resolveEffectiveCookies(cookiesFilePath)
+        if (path.isBlank()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        runCatching {
+            File(path).forEachLine { line ->
+                val trimmed = line.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEachLine
+                val parts = trimmed.split('\t')
+                if (parts.size >= 7 && parts[0].contains("instagram.com", ignoreCase = true)) {
+                    map[parts[5]] = parts[6]
+                }
+            }
+        }
+        return map
+    }
+
+    /**
+     * Direct authenticated Instagram private web API (/api/v1/media/{pk}/info/).
+     * Works for Reels, single Videos, single Photos, AND Carousels using saved WebView cookies!
+     */
+    private fun probeInstagramApiWithCookies(
+        url: String,
+        platform: String,
+        cookiesFilePath: String,
+        instagramUserAgent: String,
+    ): ExtractedMediaInfo? {
+        val cookies = readCookiesForInstagram(cookiesFilePath)
+        val sessionId = cookies["sessionid"] ?: return null
         val shortcode = UrlUtils.extractInstagramShortcode(url) ?: return null
-        val embedUrl = "https://www.instagram.com/p/$shortcode/embed/captioned/"
+        val pk = UrlUtils.shortcodeToInstagramPk(shortcode) ?: return null
+
+        val cookieHeader = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        val csrf = cookies["csrftoken"].orEmpty()
+        val ua = instagramUserAgent.ifBlank { USER_AGENT }
+
         return runCatching {
             val req = Request.Builder()
-                .url(embedUrl)
-                .header("User-Agent", USER_AGENT)
+                .url("https://www.instagram.com/api/v1/media/$pk/info/")
+                .header("User-Agent", ua)
+                .header("Cookie", cookieHeader)
+                .header("X-IG-App-ID", "936619743392459")
+                .header("X-CSRFToken", csrf)
+                .header("X-Requested-With", "XMLHttpRequest")
+                .header("Referer", url)
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                val html = resp.body?.string()?.take(400_000) ?: return null
+                val body = resp.body?.string() ?: return null
+                val root = JSONObject(body)
+                val items = root.optJSONArray("items") ?: return null
+                val item = items.optJSONObject(0) ?: return null
+                val userObj = item.optJSONObject("user")
+                val username = userObj?.optString("username").orEmpty()
+                val captionText = item.optJSONObject("caption")?.optString("text").orEmpty()
+                val title = captionText.lineSequence().firstOrNull()?.trim()?.take(80)?.ifBlank { null }
+                    ?: if (username.isNotBlank()) "Instagram by @$username ($shortcode)" else "Instagram $shortcode"
 
-                fun unescapeIg(s: String): String = s
-                    .replace("\\/", "/")
-                    .replace("\\u0026", "&")
-                    .replace("&amp;", "&")
+                val carousel = item.optJSONArray("carousel_media")
+                if (carousel != null && carousel.length() > 0) {
+                    val entries = mutableListOf<PlaylistEntry>()
+                    for (i in 0 until carousel.length()) {
+                        val slide = carousel.optJSONObject(i) ?: continue
+                        val slideVideo = slide.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url").orEmpty()
+                        val slideImg = slide.optJSONObject("image_versions2")?.optJSONArray("candidates")
+                            ?.optJSONObject(0)?.optString("url").orEmpty()
+                        val mediaUrl = slideVideo.ifBlank { slideImg }
+                        if (mediaUrl.isBlank()) continue
+                        entries.add(
+                            PlaylistEntry(
+                                id = slide.optString("id", "slide_$i"),
+                                title = "$title — Slide ${i + 1}",
+                                url = mediaUrl,
+                                uploader = username,
+                                durationSec = slide.optDouble("video_duration", 0.0).toLong(),
+                                thumbnailUrl = slideImg.ifBlank { mediaUrl },
+                            )
+                        )
+                    }
+                    if (entries.isNotEmpty()) {
+                        return ExtractedMediaInfo(
+                            url = url,
+                            title = title,
+                            uploader = username,
+                            platform = platform,
+                            description = captionText.take(400),
+                            thumbnailUrl = entries.first().thumbnailUrl,
+                            isPlaylist = true,
+                            playlistEntries = entries,
+                        )
+                    }
+                }
 
-                val videoUrl = Regex(""""video_url"\s*:\s*"(https?:[^"]+)"""").find(html)
-                    ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
-                val displayUrl = Regex(""""display_url"\s*:\s*"(https?:[^"]+)"""").find(html)
-                    ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
-                    ?: Regex("""class=["']EmbeddedMediaImage["'][^>]+src=["'](https?://[^"']+)["']""")
-                        .find(html)?.groupValues?.getOrNull(1)?.let(::unescapeIg)
-                val mediaUrl = videoUrl ?: displayUrl ?: return null
-
-                val username = Regex("""class=["']UsernameText["'][^>]*>([^<]+)<""").find(html)
-                    ?.groupValues?.getOrNull(1)?.let(::decodeHtmlEntities).orEmpty()
-                val title = if (username.isNotBlank()) "Instagram by @$username ($shortcode)"
-                else "Instagram $shortcode"
+                val videoUrl = item.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url").orEmpty()
+                val imageUrl = item.optJSONObject("image_versions2")?.optJSONArray("candidates")
+                    ?.optJSONObject(0)?.optString("url").orEmpty()
+                val mediaUrl = videoUrl.ifBlank { imageUrl }
+                if (mediaUrl.isBlank()) return null
 
                 ExtractedMediaInfo(
                     url = mediaUrl,
                     title = title,
                     uploader = username,
                     platform = platform,
-                    thumbnailUrl = displayUrl ?: mediaUrl,
+                    description = captionText.take(400),
+                    durationSec = item.optDouble("video_duration", 0.0).toLong(),
+                    thumbnailUrl = imageUrl.ifBlank { mediaUrl },
                     isDirectFile = true,
-                    directMimeType = if (videoUrl != null) "video/mp4" else "image/jpeg",
+                    directMimeType = if (videoUrl.isNotBlank()) "video/mp4" else "image/jpeg",
                 )
             }
         }.getOrNull()
+    }
+
+    private fun probeInstagramEmbedFallback(url: String, platform: String): ExtractedMediaInfo? {
+        val shortcode = UrlUtils.extractInstagramShortcode(url) ?: return null
+        val endpoints = listOf(
+            "https://www.instagram.com/reel/$shortcode/embed/captioned/",
+            "https://www.instagram.com/p/$shortcode/embed/captioned/",
+            "https://www.instagram.com/p/$shortcode/embed/",
+        )
+        fun unescapeIg(s: String): String = s
+            .replace("\\\\/", "/")
+            .replace("\\/", "/")
+            .replace("\\\\u0026", "&")
+            .replace("\\u0026", "&")
+            .replace("\\u0025", "%")
+            .replace("&amp;", "&")
+            .replace("\\\"", "\"")
+            .trim()
+
+        for (embedUrl in endpoints) {
+            val found = runCatching {
+                val req = Request.Builder()
+                    .url(embedUrl)
+                    .header("User-Agent", DESKTOP_USER_AGENT)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val html = resp.body?.string()?.take(500_000) ?: return@use null
+
+                    val videoUrl = Regex("""\\?"video_url\\?"\s*:\s*\\?"(https?[^"\\]+(?:\\.[^"\\]*)*)\\?"""").find(html)
+                        ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+                        ?: Regex("""\\?"video_versions\\?"\s*:\s*\[\s*\{[^}]*\\?"url\\?"\s*:\s*\\?"(https?[^"\\]+(?:\\.[^"\\]*)*)\\?"""").find(html)
+                            ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+                        ?: Regex("""<video[^>]+src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).find(html)
+                            ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+                        ?: Regex("""<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).find(html)
+                            ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+
+                    val displayUrl = Regex("""\\?"display_url\\?"\s*:\s*\\?"(https?[^"\\]+(?:\\.[^"\\]*)*)\\?"""").find(html)
+                        ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+                        ?: Regex("""class=["']EmbeddedMediaImage["'][^>]+src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).find(html)
+                            ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+                        ?: Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).find(html)
+                            ?.groupValues?.getOrNull(1)?.let(::unescapeIg)
+
+                    val mediaUrl = videoUrl ?: displayUrl ?: return@use null
+                    val username = Regex("""class=["']UsernameText["'][^>]*>([^<]+)<""").find(html)
+                        ?.groupValues?.getOrNull(1)?.let(::decodeHtmlEntities).orEmpty()
+                    val title = if (username.isNotBlank()) "Instagram by @$username ($shortcode)"
+                    else "Instagram $shortcode"
+
+                    ExtractedMediaInfo(
+                        url = mediaUrl,
+                        title = title,
+                        uploader = username,
+                        platform = platform,
+                        thumbnailUrl = displayUrl ?: mediaUrl,
+                        isDirectFile = true,
+                        directMimeType = if (videoUrl != null) "video/mp4" else "image/jpeg",
+                    )
+                }
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun probeHtmlMediaFallback(url: String, platform: String): ExtractedMediaInfo? {
         return runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", USER_AGENT)
+                .header("User-Agent", DESKTOP_USER_AGENT)
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
@@ -440,7 +634,7 @@ class MediaExtractorEngine(private val context: Context) {
                         .find(html)?.groupValues?.getOrNull(1)
                     ?: return null
 
-                val thumb = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                val thumb = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
                     .find(html)?.groupValues?.getOrNull(1).orEmpty()
 
                 ExtractedMediaInfo(
@@ -475,61 +669,101 @@ class MediaExtractorEngine(private val context: Context) {
         } else extracted
         val cleanUrl = UrlUtils.normalizeUrl(resolved)
         val isIg = UrlUtils.isInstagramUrl(cleanUrl)
+        val effectiveCookies = resolveEffectiveCookies(options.cookiesFilePath)
+        val effectiveOptions = options.copy(cookiesFilePath = effectiveCookies)
         val isObviousDirect = options.mode == DownloadMode.DIRECT || UrlUtils.isLikelyDirectFile(cleanUrl)
 
         if (isObviousDirect) {
-            return@withContext downloadDirectFile(cleanUrl, options, onProgress)
+            return@withContext downloadDirectFile(cleanUrl, effectiveOptions, onProgress)
         }
 
         val st = ensureInitialized()
-        if (!st.ytDlpReady) {
-            if (isIg) {
-                probeInstagramEmbedFallback(cleanUrl, "Instagram")?.let { probed ->
-                    return@withContext downloadDirectFile(
-                        probed.url,
-                        options.copy(expectedTitle = probed.title, expectedUploader = probed.uploader, expectedThumbnailUrl = probed.thumbnailUrl),
+        var primaryError: Throwable? = null
+        if (st.ytDlpReady) {
+            val ytdlpTry = runCatching {
+                downloadWithYtDlp(cleanUrl, processId, effectiveOptions, st, onProgress)
+            }
+            if (ytdlpTry.isSuccess) return@withContext ytdlpTry.getOrThrow()
+
+            val err = ytdlpTry.exceptionOrNull()
+            if (err is YoutubeDL.CanceledException) throw err
+            primaryError = err
+
+            // If --embed-thumbnail caused a 403/post-processing failure (common on Instagram CDN), retry without it!
+            if (effectiveOptions.embedThumbnail &&
+                (err?.message.orEmpty().contains("thumbnail", true) ||
+                    err?.message.orEmpty().contains("EmbedThumbnail", true) ||
+                    err?.message.orEmpty().contains("403", true))
+            ) {
+                val retryNoThumb = runCatching {
+                    downloadWithYtDlp(cleanUrl, "${processId}_nt", effectiveOptions.copy(embedThumbnail = false), st, onProgress)
+                }
+                if (retryNoThumb.isSuccess) return@withContext retryNoThumb.getOrThrow()
+            }
+        }
+
+        // Fallbacks for Instagram (authenticated API -> multi-endpoint embed -> direct/HTML)
+        val platform = UrlUtils.detectPlatform(cleanUrl)
+        if (isIg) {
+            val apiProbed = probeInstagramApiWithCookies(cleanUrl, platform, effectiveCookies, effectiveOptions.instagramUserAgent)
+            if (apiProbed != null) {
+                val targetMediaUrl = if (apiProbed.isPlaylist) apiProbed.playlistEntries.firstOrNull()?.url ?: "" else apiProbed.url
+                if (targetMediaUrl.isNotBlank()) {
+                    val dl = runCatching {
+                        downloadDirectFile(
+                            targetMediaUrl,
+                            effectiveOptions.copy(
+                                expectedTitle = apiProbed.title,
+                                expectedUploader = apiProbed.uploader.ifBlank { effectiveOptions.expectedUploader },
+                                expectedThumbnailUrl = apiProbed.thumbnailUrl.ifBlank { effectiveOptions.expectedThumbnailUrl },
+                            ),
+                            onProgress,
+                        )
+                    }
+                    if (dl.isSuccess) return@withContext dl.getOrThrow()
+                }
+            }
+
+            val embedProbed = probeInstagramEmbedFallback(cleanUrl, platform)
+            if (embedProbed != null) {
+                val dl = runCatching {
+                    downloadDirectFile(
+                        embedProbed.url,
+                        effectiveOptions.copy(
+                            expectedTitle = embedProbed.title,
+                            expectedUploader = embedProbed.uploader.ifBlank { effectiveOptions.expectedUploader },
+                            expectedThumbnailUrl = embedProbed.thumbnailUrl.ifBlank { effectiveOptions.expectedThumbnailUrl },
+                        ),
                         onProgress,
                     )
                 }
+                if (dl.isSuccess) return@withContext dl.getOrThrow()
             }
-            return@withContext downloadDirectFile(cleanUrl, options, onProgress)
         }
 
-        val ytdlpTry = runCatching {
-            downloadWithYtDlp(cleanUrl, processId, options, st, onProgress)
-        }
-        if (ytdlpTry.isSuccess) return@withContext ytdlpTry.getOrThrow()
-
-        val err = ytdlpTry.exceptionOrNull()
-        if (err is YoutubeDL.CanceledException) throw err
-
-        // Fallback: Instagram embed (handles photo posts & rate-limited public reels), direct HTTP, or HTML og:video/og:image
-        val directFallback = runCatching {
-            val platform = UrlUtils.detectPlatform(cleanUrl)
-            val probed = (if (isIg) probeInstagramEmbedFallback(cleanUrl, platform) else null)
-                ?: probeDirectUrl(cleanUrl, platform)
-                ?: probeHtmlMediaFallback(cleanUrl, platform)
-            if (probed != null) {
+        val otherProbed = probeDirectUrl(cleanUrl, platform) ?: probeHtmlMediaFallback(cleanUrl, platform)
+        if (otherProbed != null) {
+            val dl = runCatching {
                 downloadDirectFile(
-                    probed.url,
-                    options.copy(
-                        expectedTitle = probed.title,
-                        expectedUploader = probed.uploader.ifBlank { options.expectedUploader },
-                        expectedThumbnailUrl = probed.thumbnailUrl.ifBlank { options.expectedThumbnailUrl },
+                    otherProbed.url,
+                    effectiveOptions.copy(
+                        expectedTitle = otherProbed.title,
+                        expectedThumbnailUrl = otherProbed.thumbnailUrl.ifBlank { effectiveOptions.expectedThumbnailUrl },
                     ),
                     onProgress,
                 )
-            } else {
-                val rawErr = err?.message.orEmpty()
-                if (isIg && (rawErr.contains("login", true) || rawErr.contains("cookies", true) ||
-                        rawErr.contains("rate-limit", true) || rawErr.contains("empty media", true))
-                ) {
-                    throw IllegalStateException("Instagram requires login/cookies. Open Settings → Sign in to Instagram, then retry.")
-                }
-                throw err ?: IllegalStateException("Download failed")
             }
+            if (dl.isSuccess) return@withContext dl.getOrThrow()
         }
-        directFallback.getOrElse { throw (err ?: it) }
+
+        val rawErr = primaryError?.message.orEmpty()
+        if (isIg && (rawErr.contains("login", true) || rawErr.contains("cookies", true) ||
+                rawErr.contains("rate-limit", true) || rawErr.contains("empty media", true) ||
+                rawErr.contains("not available", true))
+        ) {
+            throw IllegalStateException("Instagram requires login/cookies. Open Settings → Sign in to Instagram, then retry.")
+        }
+        throw primaryError ?: IllegalStateException("Download failed")
     }
 
     private fun downloadWithYtDlp(
@@ -541,6 +775,7 @@ class MediaExtractorEngine(private val context: Context) {
     ): DownloadOutcome {
         val jobDir = File(mediaRootDir, "job_${System.currentTimeMillis()}_${(100..999).random()}").apply { mkdirs() }
         val outputTemplate = File(jobDir, "%(title).90B [%(id)s].%(ext)s").absolutePath
+        val isIg = UrlUtils.isInstagramUrl(url)
 
         val request = YoutubeDLRequest(url).apply {
             addOption("-o", outputTemplate)
@@ -550,11 +785,20 @@ class MediaExtractorEngine(private val context: Context) {
             addOption("--no-warnings")
             addOption("--print", "after_move:filepath")
 
-            if (options.cookiesFilePath.isNotBlank() && File(options.cookiesFilePath).exists()) {
-                addOption("--cookies", options.cookiesFilePath)
+            val effectiveCookies = resolveEffectiveCookies(options.cookiesFilePath)
+            if (effectiveCookies.isNotBlank()) {
+                addOption("--cookies", effectiveCookies)
             }
 
-            if (options.useAria2c && engineStatus.aria2cReady) {
+            if (isIg) {
+                addOption("--referer", "https://www.instagram.com/")
+                if (options.instagramUserAgent.isNotBlank()) {
+                    addOption("--user-agent", options.instagramUserAgent)
+                }
+                addOption("--add-header", "X-IG-App-ID:936619743392459")
+            }
+
+            if (options.useAria2c && engineStatus.aria2cReady && !isIg) {
                 addOption("--downloader", "libaria2c.so")
                 addOption("--external-downloader-args", "aria2c:--summary-interval=1")
             }
@@ -572,7 +816,6 @@ class MediaExtractorEngine(private val context: Context) {
                 DownloadMode.CUSTOM -> {
                     val sel = options.customFormatSelector?.trim().orEmpty()
                     if (sel.isNotBlank()) {
-                        // Auto-append bestaudio merge if user picked a video-only format id
                         if (sel.contains("+") || sel.contains("/")) {
                             addOption("-f", sel)
                         } else {
@@ -588,10 +831,11 @@ class MediaExtractorEngine(private val context: Context) {
 
                 DownloadMode.VIDEO, DownloadMode.DIRECT -> {
                     val maxH = options.videoMaxHeight
-                    val selector = if (maxH != null && maxH > 0) {
-                        "bv*[height<=${maxH}][ext=mp4]+ba[ext=m4a]/bv*[height<=${maxH}]+ba/b[height<=${maxH}]/best"
-                    } else {
-                        "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best"
+                    val selector = when {
+                        isIg -> "best[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best"
+                        maxH != null && maxH > 0 ->
+                            "bv*[height<=${maxH}][ext=mp4]+ba[ext=m4a]/bv*[height<=${maxH}]+ba/b[height<=${maxH}]/best"
+                        else -> "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best"
                     }
                     addOption("-f", selector)
                     if (engineStatus.ffmpegReady) {
@@ -607,7 +851,7 @@ class MediaExtractorEngine(private val context: Context) {
                 addOption("--embed-thumbnail")
                 addOption("--convert-thumbnails", "jpg")
             }
-            if (options.downloadSubtitles) {
+            if (options.downloadSubtitles && !isIg) {
                 addOption("--write-subs")
                 addOption("--write-auto-subs")
                 addOption("--sub-langs", options.subtitleLang.ifBlank { "en" })
@@ -615,7 +859,7 @@ class MediaExtractorEngine(private val context: Context) {
                     addOption("--embed-subs")
                 }
             }
-            if (options.sponsorBlock && engineStatus.ffmpegReady) {
+            if (options.sponsorBlock && engineStatus.ffmpegReady && !isIg) {
                 addOption("--sponsorblock-remove", "sponsor,intro,outro,selfpromo")
             }
 
@@ -873,6 +1117,8 @@ class MediaExtractorEngine(private val context: Context) {
 
     companion object {
         const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36 ShareVault/3.0"
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Mobile Safari/537.36"
+        const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 }

@@ -40,12 +40,22 @@ object UrlUtils {
         if (!isInstagramUrl(url)) return url
         return runCatching {
             val uri = Uri.parse(url)
-            val cleanPath = uri.path.orEmpty()
+            val path = uri.path.orEmpty()
+            // If Instagram bounced us to /accounts/login/?next=..., unwrap the real post/reel URL
+            if (path.startsWith("/accounts/login", ignoreCase = true)) {
+                val next = uri.getQueryParameter("next")
+                if (!next.isNullOrBlank()) {
+                    val target = if (next.startsWith("http")) next else "https://www.instagram.com$next"
+                    return normalizeUrl(target)
+                }
+            }
+            val cleanPath = path
                 .replace(Regex("^/reels/"), "/reel/")
-            // Strip tracking params (igsh, igshid, utm_*) that break dedupe or confuse extractors
+                .let { if (it.endsWith("/")) it else "$it/" }
+            // yt-dlp's Instagram _VALID_URL only matches (?:www\.)?instagram.com (NOT m.instagram.com or instagr.am)
             Uri.Builder()
-                .scheme(uri.scheme ?: "https")
-                .authority(uri.authority ?: "www.instagram.com")
+                .scheme("https")
+                .authority("www.instagram.com")
                 .path(cleanPath)
                 .build()
                 .toString()
@@ -56,6 +66,24 @@ object UrlUtils {
         if (!isInstagramUrl(url)) return null
         val match = Regex("""/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)""").find(url.orEmpty())
         return match?.groupValues?.getOrNull(1)
+    }
+
+    /**
+     * Converts an Instagram URL shortcode (base64 alphabet) into its numeric media PK
+     * for calling /api/v1/media/{pk}/info/ directly.
+     */
+    fun shortcodeToInstagramPk(shortcode: String): String? {
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        val clean = shortcode.take(11) // private posts may append 28 chars after the 11-char shortcode
+        if (clean.isBlank()) return null
+        var pk = java.math.BigInteger.ZERO
+        val base = java.math.BigInteger.valueOf(64)
+        for (ch in clean) {
+            val idx = alphabet.indexOf(ch)
+            if (idx < 0) return null
+            pk = pk.multiply(base).add(java.math.BigInteger.valueOf(idx.toLong()))
+        }
+        return pk.toString()
     }
 
     fun domainOf(url: String?): String? {

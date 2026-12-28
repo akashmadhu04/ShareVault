@@ -170,7 +170,7 @@ class MainActivity : AppCompatActivity() {
                 fetchError = null
                 scope.launch {
                     val st = app.settings.settings.first()
-                    val result = app.extractor.fetchInfo(cleaned, st.cookiesFilePath)
+                    val result = app.extractor.fetchInfo(cleaned, st.cookiesFilePath, st.instagramUserAgent)
                     isFetching = false
                     result.onSuccess { info ->
                         extractedInfo = info
@@ -319,6 +319,7 @@ class MainActivity : AppCompatActivity() {
                                                     exportToMediaStore = st.autoExportMediaStore,
                                                     customArgs = st.customYtDlpArgs,
                                                     cookiesFilePath = st.cookiesFilePath,
+                                                    instagramUserAgent = st.instagramUserAgent,
                                                 ),
                                             )
                                             urlText = ""
@@ -344,6 +345,9 @@ class MainActivity : AppCompatActivity() {
                                                     embedThumbnail = st.embedThumbnail,
                                                     embedMetadata = st.embedMetadata,
                                                     exportToMediaStore = st.autoExportMediaStore,
+                                                    customArgs = st.customYtDlpArgs,
+                                                    cookiesFilePath = st.cookiesFilePath,
+                                                    instagramUserAgent = st.instagramUserAgent,
                                                 ),
                                             )
                                         }
@@ -407,6 +411,9 @@ class MainActivity : AppCompatActivity() {
                                                     embedThumbnail = st.embedThumbnail,
                                                     embedMetadata = st.embedMetadata,
                                                     exportToMediaStore = st.autoExportMediaStore,
+                                                    customArgs = st.customYtDlpArgs,
+                                                    cookiesFilePath = st.cookiesFilePath,
+                                                    instagramUserAgent = st.instagramUserAgent,
                                                 ),
                                             )
                                         }
@@ -458,7 +465,7 @@ class MainActivity : AppCompatActivity() {
                                     onClearCookies = {
                                         scope.launch {
                                             File(filesDir, "cookies.txt").delete()
-                                            app.settings.update { it.copy(cookiesFilePath = "") }
+                                            app.settings.update { it.copy(cookiesFilePath = "", instagramUserAgent = "") }
                                         }
                                     },
                                     onAddFolder = { name -> scope.launch { app.repository.createFolder(name) } },
@@ -547,13 +554,13 @@ class MainActivity : AppCompatActivity() {
                     if (showInstagramLogin) {
                         InstagramLoginDialog(
                             onDismiss = { showInstagramLogin = false },
-                            onCookiesSaved = { path ->
+                            onCookiesSaved = { path, ua ->
                                 scope.launch {
-                                    app.settings.update { it.copy(cookiesFilePath = path) }
+                                    app.settings.update { it.copy(cookiesFilePath = path, instagramUserAgent = ua) }
                                     fetchError = null
                                     Toast.makeText(
                                         this@MainActivity,
-                                        "Instagram login saved! You can now download Reels, Stories & private posts.",
+                                        "Instagram login saved! You can now download Reels, Carousels, Stories & private posts.",
                                         Toast.LENGTH_LONG,
                                     ).show()
                                 }

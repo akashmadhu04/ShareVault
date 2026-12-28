@@ -28,6 +28,7 @@ data class UserSettings(
     val dynamicColor: Boolean = false,
     val customYtDlpArgs: String = "",
     val cookiesFilePath: String = "",
+    val instagramUserAgent: String = "",
     val ytDlpChannel: String = "stable",      // stable, nightly
     val ytDlpVersion: String = "",
 )
@@ -49,6 +50,7 @@ class AppSettings(private val context: Context) {
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val CUSTOM_ARGS = stringPreferencesKey("custom_ytdlp_args")
         val COOKIES_PATH = stringPreferencesKey("cookies_file_path")
+        val IG_USER_AGENT = stringPreferencesKey("instagram_user_agent")
         val YTDLP_CHANNEL = stringPreferencesKey("ytdlp_channel")
         val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
     }
@@ -70,6 +72,7 @@ class AppSettings(private val context: Context) {
             dynamicColor = p[Keys.DYNAMIC_COLOR] ?: false,
             customYtDlpArgs = p[Keys.CUSTOM_ARGS] ?: "",
             cookiesFilePath = p[Keys.COOKIES_PATH] ?: "",
+            instagramUserAgent = p[Keys.IG_USER_AGENT] ?: "",
             ytDlpChannel = p[Keys.YTDLP_CHANNEL] ?: "stable",
             ytDlpVersion = p[Keys.YTDLP_VERSION] ?: "",
         )
@@ -93,6 +96,7 @@ class AppSettings(private val context: Context) {
                 dynamicColor = p[Keys.DYNAMIC_COLOR] ?: false,
                 customYtDlpArgs = p[Keys.CUSTOM_ARGS] ?: "",
                 cookiesFilePath = p[Keys.COOKIES_PATH] ?: "",
+                instagramUserAgent = p[Keys.IG_USER_AGENT] ?: "",
                 ytDlpChannel = p[Keys.YTDLP_CHANNEL] ?: "stable",
                 ytDlpVersion = p[Keys.YTDLP_VERSION] ?: "",
             )
@@ -112,6 +116,7 @@ class AppSettings(private val context: Context) {
             p[Keys.DYNAMIC_COLOR] = next.dynamicColor
             p[Keys.CUSTOM_ARGS] = next.customYtDlpArgs
             p[Keys.COOKIES_PATH] = next.cookiesFilePath
+            p[Keys.IG_USER_AGENT] = next.instagramUserAgent
             p[Keys.YTDLP_CHANNEL] = next.ytDlpChannel
             p[Keys.YTDLP_VERSION] = next.ytDlpVersion
         }

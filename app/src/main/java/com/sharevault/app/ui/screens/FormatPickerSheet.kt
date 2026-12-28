@@ -115,6 +115,7 @@ fun FormatPickerSheet(
         folderId = selectedFolderId,
         customArgs = settings.customYtDlpArgs,
         cookiesFilePath = settings.cookiesFilePath,
+        instagramUserAgent = settings.instagramUserAgent,
         expectedTitle = info.title,
         expectedUploader = info.uploader,
         expectedThumbnailUrl = info.thumbnailUrl,
