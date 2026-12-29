@@ -52,6 +52,7 @@ import com.sharevault.app.engine.UrlUtils
 import com.sharevault.app.ui.screens.DownloadScreen
 import com.sharevault.app.ui.screens.FormatPickerSheet
 import com.sharevault.app.ui.screens.InstagramLoginDialog
+import com.sharevault.app.ui.screens.InstagramWebViewExtractorDialog
 import com.sharevault.app.ui.screens.LibraryScreen
 import com.sharevault.app.ui.screens.MiniPlayerBar
 import com.sharevault.app.ui.screens.MusicScreen
@@ -70,6 +71,7 @@ import java.io.File
 class MainActivity : AppCompatActivity() {
 
     private val incomingUrlState = mutableStateOf<String?>(null)
+    private val incomingWebViewUrlState = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -98,6 +100,7 @@ class MainActivity : AppCompatActivity() {
             var extractedInfo by remember { mutableStateOf<ExtractedMediaInfo?>(null) }
             var showNowPlaying by remember { mutableStateOf(false) }
             var showInstagramLogin by remember { mutableStateOf(false) }
+            var igExtractorUrl by remember { mutableStateOf<String?>(null) }
             var videoItem by remember { mutableStateOf<VaultItemEntity?>(null) }
             var storageStats by remember { mutableStateOf(StorageStats()) }
             var isUpdatingYtDlp by remember { mutableStateOf(false) }
@@ -175,7 +178,13 @@ class MainActivity : AppCompatActivity() {
                     result.onSuccess { info ->
                         extractedInfo = info
                     }.onFailure { err ->
-                        fetchError = err.message ?: "Could not extract media info from this link"
+                        if (UrlUtils.isInstagramUrl(cleaned)) {
+                            // Automatically fall back to Chromium WebView media sniffer (real browser TLS + JS + cookies!)
+                            igExtractorUrl = cleaned
+                            fetchError = null
+                        } else {
+                            fetchError = err.message ?: "Could not extract media info from this link"
+                        }
                     }
                 }
             }
@@ -198,6 +207,17 @@ class MainActivity : AppCompatActivity() {
                     urlText = incoming
                     incomingUrlState.value = null
                     triggerFetch(incoming)
+                }
+            }
+
+            // Handle deep link from ShareReceiverActivity -> Instagram Browser Extractor
+            val incomingWebView = incomingWebViewUrlState.value
+            LaunchedEffect(incomingWebView) {
+                if (!incomingWebView.isNullOrBlank()) {
+                    selectedTab = 0
+                    urlText = incomingWebView
+                    incomingWebViewUrlState.value = null
+                    igExtractorUrl = incomingWebView
                 }
             }
 
@@ -365,6 +385,7 @@ class MainActivity : AppCompatActivity() {
                                         }
                                     },
                                     onInstagramLogin = { showInstagramLogin = true },
+                                    onOpenBrowserExtractor = { igExtractorUrl = it },
                                 )
 
                                 1 -> LibraryScreen(
@@ -567,6 +588,23 @@ class MainActivity : AppCompatActivity() {
                             },
                         )
                     }
+
+                    // Built-in Chromium WebView Extractor for Instagram (bypasses yt-dlp 429 & React-only embeds!)
+                    igExtractorUrl?.let { target ->
+                        InstagramWebViewExtractorDialog(
+                            targetUrl = target,
+                            onDismiss = { igExtractorUrl = null },
+                            onExtracted = { info ->
+                                igExtractorUrl = null
+                                extractedInfo = info
+                            },
+                            onCookiesUpdated = { path, ua ->
+                                scope.launch {
+                                    app.settings.update { it.copy(cookiesFilePath = path, instagramUserAgent = ua) }
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -578,8 +616,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == ACTION_FETCH_URL) {
-            incomingUrlState.value = intent.getStringExtra(EXTRA_URL)
+        when (intent?.action) {
+            ACTION_FETCH_URL -> incomingUrlState.value = intent.getStringExtra(EXTRA_URL)
+            ACTION_IG_WEBVIEW_EXTRACT -> incomingWebViewUrlState.value = intent.getStringExtra(EXTRA_URL)
         }
     }
 
@@ -609,6 +648,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val ACTION_FETCH_URL = "com.sharevault.app.ACTION_FETCH_URL"
+        const val ACTION_IG_WEBVIEW_EXTRACT = "com.sharevault.app.ACTION_IG_WEBVIEW_EXTRACT"
         const val EXTRA_URL = "extra_url"
     }
 }

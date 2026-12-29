@@ -255,13 +255,18 @@ class MediaExtractorEngine(private val context: Context) {
             addOption("--flat-playlist")
             if (cookiesFilePath.isNotBlank() && File(cookiesFilePath).exists()) {
                 addOption("--cookies", cookiesFilePath)
+                val cleanUa = instagramUserAgent
+                    .replace("; wv)", ")")
+                    .replace(" wv)", ")")
+                    .replace(Regex("""\s+Version/\d+\.\d+"""), "")
+                    .trim()
+                if (cleanUa.isNotBlank()) {
+                    addOption("--add-header", "User-Agent:$cleanUa")
+                }
             }
             if (isIg) {
-                addOption("--referer", "https://www.instagram.com/")
-                if (instagramUserAgent.isNotBlank()) {
-                    addOption("--user-agent", instagramUserAgent)
-                }
-                addOption("--add-header", "X-IG-App-ID:936619743392459")
+                addOption("-R", "2")
+                addOption("--socket-timeout", "10")
             }
         }
         val response = YoutubeDL.getInstance().execute(request, "info_${System.currentTimeMillis()}", null)
@@ -788,14 +793,18 @@ class MediaExtractorEngine(private val context: Context) {
             val effectiveCookies = resolveEffectiveCookies(options.cookiesFilePath)
             if (effectiveCookies.isNotBlank()) {
                 addOption("--cookies", effectiveCookies)
-            }
-
-            if (isIg) {
-                addOption("--referer", "https://www.instagram.com/")
-                if (options.instagramUserAgent.isNotBlank()) {
-                    addOption("--user-agent", options.instagramUserAgent)
+                val cleanUa = options.instagramUserAgent
+                    .replace("; wv)", ")")
+                    .replace(" wv)", ")")
+                    .replace(Regex("""\s+Version/\d+\.\d+"""), "")
+                    .trim()
+                if (cleanUa.isNotBlank()) {
+                    addOption("--add-header", "User-Agent:$cleanUa")
                 }
-                addOption("--add-header", "X-IG-App-ID:936619743392459")
+            }
+            if (isIg) {
+                addOption("-R", "2")
+                addOption("--socket-timeout", "15")
             }
 
             if (options.useAria2c && engineStatus.aria2cReady && !isIg) {

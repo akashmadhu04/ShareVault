@@ -255,8 +255,9 @@ class ShareReceiverActivity : ComponentActivity() {
                             ) {
                                 OutlinedButton(
                                     onClick = {
+                                        val isIg = UrlUtils.isInstagramUrl(extractedUrl)
                                         val open = Intent(this@ShareReceiverActivity, MainActivity::class.java).apply {
-                                            action = MainActivity.ACTION_FETCH_URL
+                                            action = if (isIg) MainActivity.ACTION_IG_WEBVIEW_EXTRACT else MainActivity.ACTION_FETCH_URL
                                             putExtra(MainActivity.EXTRA_URL, extractedUrl)
                                             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                                         }
@@ -267,7 +268,7 @@ class ShareReceiverActivity : ComponentActivity() {
                                 ) {
                                     Icon(Icons.Rounded.Tune, null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Choose Format")
+                                    Text(if (UrlUtils.isInstagramUrl(extractedUrl)) "Browser Extract" else "Choose Format")
                                 }
 
                                 TextButton(

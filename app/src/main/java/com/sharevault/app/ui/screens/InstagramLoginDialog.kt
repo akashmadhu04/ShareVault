@@ -42,12 +42,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
-import java.io.File
 
 /**
- * In-app WebView login for Instagram that polls cookies across all Instagram subdomains
- * (since Instagram login is a React SPA that doesn't always fire onPageFinished after auth),
- * exports Netscape cookies.txt AND the matching WebView User-Agent locally on device.
+ * In-app WebView login for Instagram using Seal's SQLite cookie DB reader
+ * (InstagramCookieHelper) and stripped non-WebView User-Agent.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -62,60 +60,24 @@ fun InstagramLoginDialog(
     var capturedUserAgent by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
-    fun collectInstagramCookies(): LinkedHashMap<String, String> {
-        val cm = CookieManager.getInstance()
-        cm.flush()
-        val domains = listOf(
-            "https://www.instagram.com",
-            "https://instagram.com",
-            "https://i.instagram.com",
-            "https://m.instagram.com",
-        )
-        val merged = LinkedHashMap<String, String>()
-        domains.forEach { d ->
-            cm.getCookie(d).orEmpty().split(';').forEach { part ->
-                val idx = part.indexOf('=')
-                if (idx > 0) {
-                    val k = part.substring(0, idx).trim()
-                    val v = part.substring(idx + 1).trim()
-                    if (k.isNotBlank() && v.isNotBlank()) merged[k] = v
-                }
-            }
+    fun saveNow(): Boolean {
+        val (path, hasSession) = InstagramCookieHelper.exportCookiesToFile(context)
+        if (!hasSession || path.isBlank()) {
+            errorMsg = "Sign in to Instagram first so your session cookie is saved."
+            return false
         }
-        return merged
+        savedOnce = true
+        onCookiesSaved(path, InstagramCookieHelper.cleanUserAgent(capturedUserAgent))
+        return true
     }
 
-    fun exportCookies(): Boolean {
-        return runCatching {
-            val merged = collectInstagramCookies()
-            if (!merged.containsKey("sessionid")) {
-                errorMsg = "Sign in to Instagram first so your session is active."
-                return false
-            }
-            val expiry = (System.currentTimeMillis() / 1000L) + 60L * 60L * 24L * 180L
-            val sb = StringBuilder()
-            sb.appendLine("# Netscape HTTP Cookie File")
-            sb.appendLine("# Generated locally by ShareVault")
-            merged.forEach { (name, value) ->
-                sb.appendLine(".instagram.com\tTRUE\t/\tTRUE\t$expiry\t$name\t$value")
-            }
-            val outFile = File(context.filesDir, "cookies.txt")
-            outFile.writeText(sb.toString())
-            savedOnce = true
-            onCookiesSaved(outFile.absolutePath, capturedUserAgent)
-            true
-        }.getOrElse {
-            errorMsg = "Failed to export cookies: ${it.message}"
-            false
-        }
-    }
-
-    // Poll every 1.2s because Instagram login completes via SPA XHR without a full page reload
     LaunchedEffect(Unit) {
         while (!sessionDetected) {
             delay(1200L)
-            val cookies = collectInstagramCookies()
-            if (cookies.containsKey("sessionid")) {
+            val cm = CookieManager.getInstance()
+            val c = cm.getCookie("https://www.instagram.com").orEmpty() +
+                cm.getCookie("https://instagram.com").orEmpty()
+            if (c.contains("sessionid=")) {
                 sessionDetected = true
                 errorMsg = null
             }
@@ -157,9 +119,7 @@ fun InstagramLoginDialog(
                     }
 
                     Button(
-                        onClick = {
-                            if (exportCookies()) onDismiss()
-                        },
+                        onClick = { if (saveNow()) onDismiss() },
                         enabled = sessionDetected,
                         modifier = Modifier.padding(end = 8.dp),
                     ) {
@@ -207,6 +167,7 @@ fun InstagramLoginDialog(
                         WebView(ctx).apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.userAgentString = InstagramCookieHelper.cleanUserAgent(settings.userAgentString)
                             capturedUserAgent = settings.userAgentString
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                             webChromeClient = object : WebChromeClient() {
@@ -216,7 +177,8 @@ fun InstagramLoginDialog(
                             }
                             webViewClient = object : WebViewClient() {
                                 override fun onPageFinished(view: WebView?, url: String?) {
-                                    if (collectInstagramCookies().containsKey("sessionid")) {
+                                    val c = CookieManager.getInstance().getCookie("https://www.instagram.com").orEmpty()
+                                    if (c.contains("sessionid=")) {
                                         sessionDetected = true
                                         errorMsg = null
                                     }

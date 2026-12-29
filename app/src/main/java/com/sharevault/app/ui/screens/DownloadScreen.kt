@@ -93,6 +93,7 @@ fun DownloadScreen(
     onRetryDownload: (VaultItemEntity) -> Unit,
     onOpenItem: (VaultItemEntity) -> Unit,
     onInstagramLogin: () -> Unit,
+    onOpenBrowserExtractor: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val detectedUrl = UrlUtils.extractFirstUrl(urlText)
@@ -369,12 +370,19 @@ fun DownloadScreen(
                                         color = MaterialTheme.colorScheme.onErrorContainer,
                                     )
                                 }
-                                if (fetchError.contains("Instagram", ignoreCase = true) &&
-                                    (fetchError.contains("login", ignoreCase = true) || fetchError.contains("cookie", ignoreCase = true))
+                                if (fetchError.contains("Instagram", ignoreCase = true) ||
+                                    (detectedUrl != null && UrlUtils.isInstagramUrl(detectedUrl))
                                 ) {
-                                    Spacer(Modifier.height(6.dp))
-                                    Button(onClick = onInstagramLogin) {
-                                        Text("Sign in to Instagram")
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (detectedUrl != null) {
+                                            Button(onClick = { onOpenBrowserExtractor(detectedUrl) }) {
+                                                Text("Browser Extract")
+                                            }
+                                        }
+                                        OutlinedButton(onClick = onInstagramLogin) {
+                                            Text("Sign in")
+                                        }
                                     }
                                 }
                             }
