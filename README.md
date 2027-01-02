@@ -4,8 +4,9 @@ Universal Android Link Downloader, Offline Vault & Background Audio Player (`com
 
 ## Latest Release — v3.0.3 (Instagram Cookie Persistence & Fresh Login Fix)
 
-- **ARM64 (Recommended — most modern phones):** [Download ShareVault-v3.0.3-arm64-v8a.apk](https://github.com/akashmadhu04/ShareVault/releases/download/v3.0.3/ShareVault-v3.0.3-arm64-v8a.apk) (72.6 MB, `versionCode 332`)
-- **ARMv7 (Older 32-bit devices):** [Download ShareVault-v3.0.3-armeabi-v7a.apk](https://github.com/akashmadhu04/ShareVault/releases/download/v3.0.3/ShareVault-v3.0.3-armeabi-v7a.apk) (65.8 MB, `versionCode 331`)
+- **ARM64 (Recommended — most modern phones):** [Download ShareVault-v3.0.3-arm64-v8a.apk](https://raw.githubusercontent.com/akashmadhu04/ShareVault/v3.0.3/releases/ShareVault-v3.0.3-arm64-v8a.apk) (72.6 MB, `versionCode 332`)
+- **ARMv7 (Older 32-bit devices):** [Download ShareVault-v3.0.3-armeabi-v7a.apk](https://raw.githubusercontent.com/akashmadhu04/ShareVault/v3.0.3/releases/ShareVault-v3.0.3-armeabi-v7a.apk) (65.8 MB, `versionCode 331`)
+- **GitHub Raw Redirect (ARM64):** https://github.com/akashmadhu04/ShareVault/raw/v3.0.3/releases/ShareVault-v3.0.3-arm64-v8a.apk
 - **Package:** `com.sharevault.app` • **Version:** `3.0.3` • **Android:** 8.0+ (API 26–35)
 - **SHA-256 (arm64-v8a):** `d7a11086f953a9ee25e6aa9c6822f19473e8c0eee685af511489e1f16412e801`
 - **SHA-256 (armeabi-v7a):** `03867e06faab56ea57a4ab6829b0af85046a0675863238d6d2bf42c685145f3c`
