@@ -67,6 +67,7 @@ import com.sharevault.app.engine.UrlUtils
 @Composable
 fun SettingsScreen(
     settings: UserSettings,
+    hasInstagramSession: Boolean,
     engineStatus: EngineStatus,
     storageStats: StorageStats,
     folders: List<FolderEntity>,
@@ -202,18 +203,25 @@ fun SettingsScreen(
         item {
             SectionCard(title = "Cookies & Custom yt-dlp Flags", icon = Icons.Rounded.Cookie) {
                 Text(
-                    if (settings.cookiesFilePath.isNotBlank()) "✓ Login cookies saved locally on device (enables Instagram Stories, private posts & age-restricted videos)."
-                    else "Sign in to Instagram once inside ShareVault to download Stories, private posts, and bypass rate limits on Reels & Carousels.",
+                    when {
+                        hasInstagramSession -> "✓ Active Instagram login session saved locally (enables Stories, private posts & bypasses anonymous limits)."
+                        settings.cookiesFilePath.isNotBlank() -> "⚠ Saved cookies file has no active Instagram sessionid. Tap \"Sign in to Instagram\" to log in again."
+                        else -> "Sign in to Instagram once inside ShareVault to download Stories, private posts, and bypass rate limits on Reels & Carousels."
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (!hasInstagramSession && settings.cookiesFilePath.isNotBlank()) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
                 Spacer(Modifier.height(8.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = onInstagramLogin) {
-                        Text(if (settings.cookiesFilePath.isNotBlank()) "Re-login Instagram" else "Sign in to Instagram")
+                        Text(if (hasInstagramSession) "Re-login Instagram" else "Sign in to Instagram")
                     }
                     OutlinedButton(onClick = onImportCookies) { Text("Import cookies.txt") }
-                    if (settings.cookiesFilePath.isNotBlank()) {
+                    if (hasInstagramSession || settings.cookiesFilePath.isNotBlank()) {
                         TextButton(onClick = onClearCookies) { Text("Clear", color = MaterialTheme.colorScheme.error) }
                     }
                 }

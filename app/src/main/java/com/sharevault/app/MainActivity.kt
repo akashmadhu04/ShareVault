@@ -458,6 +458,9 @@ class MainActivity : AppCompatActivity() {
 
                                 3 -> SettingsScreen(
                                     settings = settings,
+                                    hasInstagramSession = com.sharevault.app.ui.screens.InstagramCookieHelper.hasValidSessionCookie(
+                                        settings.cookiesFilePath.ifBlank { File(filesDir, "cookies.txt").absolutePath }
+                                    ),
                                     engineStatus = engineStatus,
                                     storageStats = storageStats,
                                     folders = folders,
@@ -484,9 +487,11 @@ class MainActivity : AppCompatActivity() {
                                     onImportCookies = { cookiesPicker.launch(arrayOf("text/plain", "*/*")) },
                                     onInstagramLogin = { showInstagramLogin = true },
                                     onClearCookies = {
-                                        scope.launch {
-                                            File(filesDir, "cookies.txt").delete()
-                                            app.settings.update { it.copy(cookiesFilePath = "", instagramUserAgent = "") }
+                                        com.sharevault.app.ui.screens.InstagramCookieHelper.clearInstagramCookies(this@MainActivity) {
+                                            scope.launch {
+                                                app.settings.update { it.copy(cookiesFilePath = "", instagramUserAgent = "") }
+                                                Toast.makeText(this@MainActivity, "Instagram cookies cleared", Toast.LENGTH_SHORT).show()
+                                            }
                                         }
                                     },
                                     onAddFolder = { name -> scope.launch { app.repository.createFolder(name) } },

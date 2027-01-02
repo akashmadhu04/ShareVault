@@ -56,9 +56,14 @@ fun InstagramLoginDialog(
     val context = LocalContext.current
     var progress by remember { mutableIntStateOf(0) }
     var sessionDetected by remember { mutableStateOf(false) }
+    var hadExistingSession by remember {
+        mutableStateOf(!InstagramCookieHelper.readSessionIdFromWebView().isNullOrBlank())
+    }
     var savedOnce by remember { mutableStateOf(false) }
+    var clearingSession by remember { mutableStateOf(false) }
     var capturedUserAgent by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     fun saveNow(): Boolean {
         val (path, hasSession) = InstagramCookieHelper.exportCookiesToFile(context)
@@ -71,13 +76,28 @@ fun InstagramLoginDialog(
         return true
     }
 
-    LaunchedEffect(Unit) {
+    fun startFreshLogin() {
+        clearingSession = true
+        sessionDetected = false
+        hadExistingSession = false
+        savedOnce = false
+        errorMsg = null
+        InstagramCookieHelper.clearInstagramCookies(context) {
+            webViewRef?.post {
+                clearingSession = false
+                webViewRef?.clearCache(true)
+                webViewRef?.loadUrl("https://www.instagram.com/accounts/login/")
+            } ?: run {
+                clearingSession = false
+            }
+        }
+    }
+
+    LaunchedEffect(clearingSession) {
+        if (clearingSession) return@LaunchedEffect
         while (!sessionDetected) {
             delay(1200L)
-            val cm = CookieManager.getInstance()
-            val c = cm.getCookie("https://www.instagram.com").orEmpty() +
-                cm.getCookie("https://instagram.com").orEmpty()
-            if (c.contains("sessionid=")) {
+            if (!clearingSession && !InstagramCookieHelper.readSessionIdFromWebView().isNullOrBlank()) {
                 sessionDetected = true
                 errorMsg = null
             }
@@ -120,7 +140,7 @@ fun InstagramLoginDialog(
 
                     Button(
                         onClick = { if (saveNow()) onDismiss() },
-                        enabled = sessionDetected,
+                        enabled = sessionDetected && !clearingSession,
                         modifier = Modifier.padding(end = 8.dp),
                     ) {
                         if (sessionDetected) {
@@ -131,8 +151,8 @@ fun InstagramLoginDialog(
                     }
                 }
 
-                if (progress in 1..99) {
-                    LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                if (progress in 1..99 || clearingSession) {
+                    LinearProgressIndicator(progress = { if (clearingSession) 0f else progress / 100f }, modifier = Modifier.fillMaxWidth())
                 }
 
                 errorMsg?.let {
@@ -149,12 +169,31 @@ fun InstagramLoginDialog(
                         color = MaterialTheme.colorScheme.primaryContainer,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(
-                            "Instagram session detected! Tap \"Save Login\" above to enable Reels, Carousels, Stories & private posts.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                if (hadExistingSession) {
+                                    "Existing session found. Tap \"Save Login\" to refresh it, or \"Fresh Login\" to sign in again."
+                                } else {
+                                    "New Instagram session detected! Tap \"Save Login\" above to save it locally."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            androidx.compose.material3.TextButton(
+                                onClick = { startFreshLogin() },
+                                enabled = !clearingSession,
+                            ) {
+                                Text("Fresh Login")
+                            }
+                        }
                     }
                 }
 
@@ -177,13 +216,13 @@ fun InstagramLoginDialog(
                             }
                             webViewClient = object : WebViewClient() {
                                 override fun onPageFinished(view: WebView?, url: String?) {
-                                    val c = CookieManager.getInstance().getCookie("https://www.instagram.com").orEmpty()
-                                    if (c.contains("sessionid=")) {
+                                    if (!clearingSession && !InstagramCookieHelper.readSessionIdFromWebView().isNullOrBlank()) {
                                         sessionDetected = true
                                         errorMsg = null
                                     }
                                 }
                             }
+                            webViewRef = this
                             loadUrl("https://www.instagram.com/accounts/login/")
                         }
                     },

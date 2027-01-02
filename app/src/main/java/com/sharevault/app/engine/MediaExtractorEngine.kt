@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.webkit.MimeTypeMap
 import com.sharevault.app.data.model.ItemType
+import com.sharevault.app.ui.screens.InstagramCookieHelper
 import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -198,18 +199,48 @@ class MediaExtractorEngine(private val context: Context) {
                     rawErr.contains("rate-limit", true) || rawErr.contains("empty media", true) ||
                     rawErr.contains("not available", true))
             ) {
-                throw IllegalStateException(
-                    "Instagram requires login/cookies for this link (or anonymous rate-limit reached). Tap \"Sign in to Instagram\" below, then retry.\n\nDetail: ${rawErr.take(180)}"
-                )
+                val hasSession = InstagramCookieHelper.hasValidSessionCookie(effectiveCookies)
+                val hint = if (hasSession) {
+                    "Instagram temporarily rate-limited or blocked automated extraction (your login cookie is still saved). Tap \"Browser Extract\" below to grab it with Chromium, or wait a moment and retry."
+                } else {
+                    "Instagram requires login/cookies for this link (or anonymous rate-limit reached). Tap \"Sign in to Instagram\" below, then retry."
+                }
+                throw IllegalStateException("$hint\n\nDetail: ${rawErr.take(180)}")
             }
             throw primaryError ?: IllegalStateException("Could not extract media from link")
         }
     }
 
     private fun resolveEffectiveCookies(configured: String): String {
-        if (configured.isNotBlank() && File(configured).exists()) return configured
+        if (configured.isNotBlank() && File(configured).exists() && File(configured).length() > 0L) {
+            return configured
+        }
         val defaultFile = File(context.filesDir, "cookies.txt")
         return if (defaultFile.exists() && defaultFile.length() > 0L) defaultFile.absolutePath else ""
+    }
+
+    /**
+     * Copies the saved cookies.txt to an isolated per-invocation temp file for yt-dlp.
+     *
+     * yt-dlp always calls cookiejar.save() on exit, and InstagramIE clears `sessionid` from
+     * the jar on any transient login redirect / rate-limit. Running against a snapshot ensures
+     * the master cookies.txt is never mutated, truncated, or raced by concurrent workers.
+     */
+    private inline fun <T> withCookieSnapshot(cookiesFilePath: String, block: (String?) -> T): T {
+        val source = resolveEffectiveCookies(cookiesFilePath)
+            .takeIf { it.isNotBlank() }
+            ?.let(::File)
+            ?.takeIf { it.exists() && it.length() > 0L }
+            ?: return block(null)
+
+        val snapDir = File(context.cacheDir, "cookie_snapshots").apply { mkdirs() }
+        val snapFile = File(snapDir, "cookies_${System.nanoTime()}_${(1000..9999).random()}.txt")
+        return try {
+            source.copyTo(snapFile, overwrite = true)
+            block(snapFile.absolutePath)
+        } finally {
+            runCatching { snapFile.delete() }
+        }
     }
 
     private fun resolveInstagramRedirect(shareUrl: String): String? {
@@ -246,22 +277,20 @@ class MediaExtractorEngine(private val context: Context) {
         platform: String,
         cookiesFilePath: String,
         instagramUserAgent: String,
-    ): ExtractedMediaInfo {
+    ): ExtractedMediaInfo = withCookieSnapshot(cookiesFilePath) { snapshotPath ->
         val isIg = UrlUtils.isInstagramUrl(url)
         val request = YoutubeDLRequest(url).apply {
             addOption("--dump-single-json")
             addOption("--no-warnings")
             addOption("--skip-download")
             addOption("--flat-playlist")
-            if (cookiesFilePath.isNotBlank() && File(cookiesFilePath).exists()) {
-                addOption("--cookies", cookiesFilePath)
-                val cleanUa = instagramUserAgent
-                    .replace("; wv)", ")")
-                    .replace(" wv)", ")")
-                    .replace(Regex("""\s+Version/\d+\.\d+"""), "")
-                    .trim()
-                if (cleanUa.isNotBlank()) {
-                    addOption("--add-header", "User-Agent:$cleanUa")
+            if (!snapshotPath.isNullOrBlank()) {
+                addOption("--cookies", snapshotPath)
+                if (isIg) {
+                    val cleanUa = InstagramCookieHelper.cleanUserAgent(instagramUserAgent)
+                    if (cleanUa.isNotBlank()) {
+                        addOption("--user-agent", cleanUa)
+                    }
                 }
             }
             if (isIg) {
@@ -435,14 +464,23 @@ class MediaExtractorEngine(private val context: Context) {
     private fun readCookiesForInstagram(cookiesFilePath: String): Map<String, String> {
         val path = resolveEffectiveCookies(cookiesFilePath)
         if (path.isBlank()) return emptyMap()
+        val nowSec = System.currentTimeMillis() / 1000L
         val map = LinkedHashMap<String, String>()
         runCatching {
-            File(path).forEachLine { line ->
-                val trimmed = line.trim()
-                if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEachLine
-                val parts = trimmed.split('\t')
+            File(path).forEachLine { rawLine ->
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty() || (trimmed.startsWith("#") && !trimmed.startsWith("#HttpOnly_"))) {
+                    return@forEachLine
+                }
+                val parts = trimmed.removePrefix("#HttpOnly_").split('\t')
                 if (parts.size >= 7 && parts[0].contains("instagram.com", ignoreCase = true)) {
-                    map[parts[5]] = parts[6]
+                    val expiry = parts[4].toLongOrNull() ?: 0L
+                    if (expiry > 0L && expiry <= nowSec) return@forEachLine
+                    val name = parts[5].trim()
+                    val value = parts[6].trim()
+                    if (name.isNotBlank() && value.isNotBlank()) {
+                        map[name] = value
+                    }
                 }
             }
         }
@@ -460,13 +498,13 @@ class MediaExtractorEngine(private val context: Context) {
         instagramUserAgent: String,
     ): ExtractedMediaInfo? {
         val cookies = readCookiesForInstagram(cookiesFilePath)
-        val sessionId = cookies["sessionid"] ?: return null
+        if (cookies["sessionid"].isNullOrBlank()) return null
         val shortcode = UrlUtils.extractInstagramShortcode(url) ?: return null
         val pk = UrlUtils.shortcodeToInstagramPk(shortcode) ?: return null
 
         val cookieHeader = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
         val csrf = cookies["csrftoken"].orEmpty()
-        val ua = instagramUserAgent.ifBlank { USER_AGENT }
+        val ua = InstagramCookieHelper.cleanUserAgent(instagramUserAgent).ifBlank { USER_AGENT }
 
         return runCatching {
             val req = Request.Builder()
@@ -474,8 +512,12 @@ class MediaExtractorEngine(private val context: Context) {
                 .header("User-Agent", ua)
                 .header("Cookie", cookieHeader)
                 .header("X-IG-App-ID", "936619743392459")
+                .header("X-ASBD-ID", "359341")
+                .header("X-IG-WWW-Claim", "0")
                 .header("X-CSRFToken", csrf)
                 .header("X-Requested-With", "XMLHttpRequest")
+                .header("Origin", "https://www.instagram.com")
+                .header("Accept", "*/*")
                 .header("Referer", url)
                 .build()
             httpClient.newCall(req).execute().use { resp ->
@@ -766,7 +808,13 @@ class MediaExtractorEngine(private val context: Context) {
                 rawErr.contains("rate-limit", true) || rawErr.contains("empty media", true) ||
                 rawErr.contains("not available", true))
         ) {
-            throw IllegalStateException("Instagram requires login/cookies. Open Settings → Sign in to Instagram, then retry.")
+            val hasSession = InstagramCookieHelper.hasValidSessionCookie(effectiveCookies)
+            val msg = if (hasSession) {
+                "Instagram temporarily rate-limited automated download (your login cookie is still saved). Open Download → Browser Extract or retry in a moment."
+            } else {
+                "Instagram requires login/cookies. Open Settings → Sign in to Instagram, then retry."
+            }
+            throw IllegalStateException(msg)
         }
         throw primaryError ?: IllegalStateException("Download failed")
     }
@@ -777,7 +825,7 @@ class MediaExtractorEngine(private val context: Context) {
         options: DownloadRequestOptions,
         engineStatus: EngineStatus,
         onProgress: (percent: Int, speed: String, eta: String, stage: String) -> Unit,
-    ): DownloadOutcome {
+    ): DownloadOutcome = withCookieSnapshot(options.cookiesFilePath) { snapshotPath ->
         val jobDir = File(mediaRootDir, "job_${System.currentTimeMillis()}_${(100..999).random()}").apply { mkdirs() }
         val outputTemplate = File(jobDir, "%(title).90B [%(id)s].%(ext)s").absolutePath
         val isIg = UrlUtils.isInstagramUrl(url)
@@ -790,16 +838,13 @@ class MediaExtractorEngine(private val context: Context) {
             addOption("--no-warnings")
             addOption("--print", "after_move:filepath")
 
-            val effectiveCookies = resolveEffectiveCookies(options.cookiesFilePath)
-            if (effectiveCookies.isNotBlank()) {
-                addOption("--cookies", effectiveCookies)
-                val cleanUa = options.instagramUserAgent
-                    .replace("; wv)", ")")
-                    .replace(" wv)", ")")
-                    .replace(Regex("""\s+Version/\d+\.\d+"""), "")
-                    .trim()
-                if (cleanUa.isNotBlank()) {
-                    addOption("--add-header", "User-Agent:$cleanUa")
+            if (!snapshotPath.isNullOrBlank()) {
+                addOption("--cookies", snapshotPath)
+                if (isIg) {
+                    val cleanUa = InstagramCookieHelper.cleanUserAgent(options.instagramUserAgent)
+                    if (cleanUa.isNotBlank()) {
+                        addOption("--user-agent", cleanUa)
+                    }
                 }
             }
             if (isIg) {
@@ -971,9 +1016,16 @@ class MediaExtractorEngine(private val context: Context) {
         onProgress: (percent: Int, speed: String, eta: String, stage: String) -> Unit,
     ): DownloadOutcome {
         onProgress(0, "", "", "Connecting...")
+        val isMetaCdn = url.contains("cdninstagram.com", ignoreCase = true) ||
+            url.contains("fbcdn.net", ignoreCase = true)
+        val ua = if (isMetaCdn) {
+            InstagramCookieHelper.cleanUserAgent(options.instagramUserAgent).ifBlank { USER_AGENT }
+        } else {
+            USER_AGENT
+        }
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", USER_AGENT)
+            .header("User-Agent", ua)
             .build()
 
         httpClient.newCall(req).execute().use { resp ->

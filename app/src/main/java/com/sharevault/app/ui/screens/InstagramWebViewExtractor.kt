@@ -60,6 +60,13 @@ import java.io.File
  */
 object InstagramCookieHelper {
     private const val WEBKIT_EPOCH_DIFF_SEC = 11_644_473_600L
+    private const val DEFAULT_COOKIE_TTL_SEC = 60L * 60L * 24L * 180L
+    private val INSTAGRAM_DOMAINS = listOf(
+        "https://www.instagram.com",
+        "https://instagram.com",
+        "https://i.instagram.com",
+        "https://m.instagram.com",
+    )
 
     fun cleanUserAgent(rawUa: String): String = rawUa
         .replace("; wv)", ")")
@@ -68,11 +75,88 @@ object InstagramCookieHelper {
         .replace(Regex("""\s+"""), " ")
         .trim()
 
+    fun hasValidSessionCookie(cookiesFilePath: String?): Boolean {
+        if (cookiesFilePath.isNullOrBlank()) return false
+        val file = File(cookiesFilePath)
+        if (!file.exists() || file.length() <= 0L) return false
+        val nowSec = System.currentTimeMillis() / 1000L
+        return runCatching {
+            file.useLines { seq ->
+                seq.any { rawLine ->
+                    val line = rawLine.trim()
+                    if (line.isEmpty() || (line.startsWith("#") && !line.startsWith("#HttpOnly_"))) {
+                        return@any false
+                    }
+                    val parts = line.removePrefix("#HttpOnly_").split('\t')
+                    if (parts.size < 7) return@any false
+                    val domain = parts[0]
+                    val expiry = parts[4].toLongOrNull() ?: 0L
+                    val name = parts[5]
+                    val value = parts[6]
+                    domain.contains("instagram.com", ignoreCase = true) &&
+                        name == "sessionid" &&
+                        value.isNotBlank() &&
+                        (expiry <= 0L || expiry > nowSec)
+                }
+            }
+        }.getOrDefault(false)
+    }
+
+    fun readSessionIdFromWebView(): String? {
+        val cm = CookieManager.getInstance()
+        for (domain in INSTAGRAM_DOMAINS) {
+            val cookieStr = cm.getCookie(domain).orEmpty()
+            for (part in cookieStr.split(';')) {
+                val idx = part.indexOf('=')
+                if (idx > 0) {
+                    val k = part.substring(0, idx).trim()
+                    val v = part.substring(idx + 1).trim()
+                    if (k == "sessionid" && v.isNotBlank()) return v
+                }
+            }
+        }
+        return null
+    }
+
+    fun clearInstagramCookies(context: android.content.Context, onDone: (() -> Unit)? = null) {
+        val cm = CookieManager.getInstance()
+        // Delete saved master cookies.txt and any temp file first
+        runCatching { File(context.filesDir, "cookies.txt").delete() }
+        runCatching { File(context.filesDir, "cookies.txt.tmp").delete() }
+
+        // Expire known Instagram cookies across all subdomains (WebView is Instagram-only in ShareVault)
+        val expiredDomains = listOf(".instagram.com", "www.instagram.com", "instagram.com", "i.instagram.com", "m.instagram.com")
+        val cookieNames = mutableSetOf("sessionid", "ds_user_id", "csrftoken", "rur", "mid", "ig_did", "ig_nrcb", "shbid", "shbts", "datr")
+        INSTAGRAM_DOMAINS.forEach { d ->
+            cm.getCookie(d).orEmpty().split(';').forEach { part ->
+                val name = part.substringBefore('=').trim()
+                if (name.isNotBlank()) cookieNames.add(name)
+            }
+        }
+        INSTAGRAM_DOMAINS.forEach { url ->
+            cookieNames.forEach { name ->
+                expiredDomains.forEach { dom ->
+                    cm.setCookie(url, "$name=; Domain=$dom; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure")
+                }
+                cm.setCookie(url, "$name=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure")
+            }
+        }
+        // Also clear Chromium's full WebView cookie store so HttpOnly cookies are guaranteed gone
+        cm.removeAllCookies {
+            runCatching { cm.flush() }
+            onDone?.invoke()
+        }
+    }
+
     fun exportCookiesToFile(context: android.content.Context): Pair<String, Boolean> {
         val cm = CookieManager.getInstance()
         runCatching { cm.flush() }
 
+        val nowSec = System.currentTimeMillis() / 1000L
+        val fallbackExpiry = nowSec + DEFAULT_COOKIE_TTL_SEC
         val lines = mutableListOf<String>()
+        val seenKeys = mutableSetOf<String>()
+        val seenNames = mutableSetOf<String>()
         var hasSession = false
 
         // 1. Seal's method: read Chromium SQLite cookie DB directly (preserves real host/path/secure/expiry!)
@@ -89,22 +173,26 @@ object InstagramCookieHelper {
                         null,
                     ).use { cursor ->
                         while (cursor.moveToNext()) {
-                            val rawHost = cursor.getString(0) ?: continue
-                            val path = cursor.getString(1) ?: "/"
+                            val rawHost = cursor.getString(0)?.trim() ?: continue
+                            val path = cursor.getString(1)?.ifBlank { "/" } ?: "/"
                             val secure = if (cursor.getLong(2) == 1L) "TRUE" else "FALSE"
                             val rawExpiry = cursor.getLong(3)
                             // Chromium stores expires_utc in microseconds since 1601-01-01
                             val expirySec = when {
-                                rawExpiry <= 0L -> (System.currentTimeMillis() / 1000L) + 60L * 60L * 24L * 180L
+                                rawExpiry <= 0L -> fallbackExpiry
                                 rawExpiry > 100_000_000_000_000L -> ((rawExpiry / 1_000_000L) - WEBKIT_EPOCH_DIFF_SEC).coerceAtLeast(0L)
                                 else -> rawExpiry
                             }
-                            val name = cursor.getString(4) ?: continue
-                            val value = cursor.getString(5) ?: ""
+                            if (rawExpiry > 0L && expirySec <= nowSec) continue
+                            val name = cursor.getString(4)?.trim() ?: continue
+                            val value = cursor.getString(5)?.trim() ?: ""
                             if (name.isBlank() || value.isBlank()) continue
-                            val host = if (rawHost.startsWith(".")) rawHost else ".$rawHost"
+                            val includeSubdomains = if (rawHost.startsWith(".")) "TRUE" else "FALSE"
+                            val key = "$rawHost|$path|$name"
+                            if (!seenKeys.add(key)) continue
+                            seenNames.add(name)
                             if (name == "sessionid") hasSession = true
-                            lines.add("$host\tTRUE\t$path\t$secure\t$expirySec\t$name\t$value")
+                            lines.add("$rawHost\t$includeSubdomains\t$path\t$secure\t$expirySec\t$name\t$value")
                         }
                     }
                 }
@@ -112,15 +200,7 @@ object InstagramCookieHelper {
         }
 
         // 2. Fallback / supplement from CookieManager across all Instagram subdomains
-        val seenNames = lines.mapNotNull { it.split('\t').getOrNull(5) }.toMutableSet()
-        val domains = listOf(
-            "https://www.instagram.com",
-            "https://instagram.com",
-            "https://i.instagram.com",
-            "https://m.instagram.com",
-        )
-        val fallbackExpiry = (System.currentTimeMillis() / 1000L) + 60L * 60L * 24L * 180L
-        domains.forEach { d ->
+        INSTAGRAM_DOMAINS.forEach { d ->
             cm.getCookie(d).orEmpty().split(';').forEach { part ->
                 val idx = part.indexOf('=')
                 if (idx > 0) {
@@ -128,6 +208,7 @@ object InstagramCookieHelper {
                     val v = part.substring(idx + 1).trim()
                     if (k.isNotBlank() && v.isNotBlank() && k !in seenNames) {
                         seenNames.add(k)
+                        seenKeys.add(".instagram.com|/|$k")
                         if (k == "sessionid") hasSession = true
                         lines.add(".instagram.com\tTRUE\t/\tTRUE\t$fallbackExpiry\t$k\t$v")
                     }
@@ -137,12 +218,21 @@ object InstagramCookieHelper {
 
         if (lines.isEmpty()) return "" to false
         val outFile = File(context.filesDir, "cookies.txt")
+        // Never overwrite an existing valid session cookie file with a session-less snapshot
+        if (!hasSession && hasValidSessionCookie(outFile.absolutePath)) {
+            return outFile.absolutePath to true
+        }
         val content = buildString {
             appendLine("# Netscape HTTP Cookie File")
             appendLine("# Exported locally by ShareVault")
             lines.forEach { appendLine(it) }
         }
-        outFile.writeText(content)
+        val tmpFile = File(context.filesDir, "cookies.txt.tmp")
+        tmpFile.writeText(content)
+        if (!tmpFile.renameTo(outFile)) {
+            outFile.writeText(content)
+            tmpFile.delete()
+        }
         return outFile.absolutePath to hasSession
     }
 }
