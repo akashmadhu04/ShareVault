@@ -27,8 +27,8 @@ android {
         applicationId = "com.sharevault.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 320
-        versionName = "3.0.2"
+        versionCode = 330
+        versionName = "3.0.3"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -105,7 +105,7 @@ androidComponents {
                 .find { it.filterType == FilterConfiguration.FilterType.ABI }
                 ?.identifier
             val offset = abiCodes[abi] ?: 0
-            output.versionCode.set(320 + offset)
+            output.versionCode.set(330 + offset)
         }
     }
 }
